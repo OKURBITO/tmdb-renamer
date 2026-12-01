@@ -1,3 +1,4 @@
+use crate::tmdb_client::TMDBMatch;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -329,6 +330,49 @@ pub fn is_media_filename(fname: &str) -> bool {
     let (_, ext_only) = split_ext_pair(fname);
     let el = ext_only.to_lowercase();
     VIDEO_EXT.contains(&el.as_str()) || SUB_EXT.contains(&el.as_str())
+}
+
+/// Peek into a folder (up to 1 child level) to detect explicit TV structure (`Season XX` / `SP` or episode tags).
+pub fn dir_looks_like_tv(dir: &Path) -> bool {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mut subdirs = Vec::new();
+    let mut checked_files = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            if detect_season_in_text(name).is_some() || is_special_folder_name(name) {
+                return true;
+            }
+            subdirs.push(p);
+        } else if p.is_file() && is_media_filename(name) {
+            checked_files += 1;
+            if extract_episode_range(name).0.is_some() {
+                return true;
+            }
+            if checked_files >= 16 {
+                break;
+            }
+        }
+    }
+    for sd in subdirs.into_iter().take(4) {
+        if let Ok(rd2) = fs::read_dir(&sd) {
+            for e2 in rd2.flatten().take(16) {
+                let p2 = e2.path();
+                let n2 = p2.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if p2.is_file() && is_media_filename(n2) && extract_episode_range(n2).0.is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_sub_lang_segment(seg: &str) -> bool {
@@ -940,6 +984,285 @@ pub fn infer_merged_folder_seasons(
         out.insert(fk, Some(matches[0]));
     }
     Some(out)
+}
+
+fn to_roman_sequel(n: i32) -> Option<&'static str> {
+    match n {
+        2 => Some("II"),
+        3 => Some("III"),
+        4 => Some("IV"),
+        5 => Some("V"),
+        6 => Some("VI"),
+        7 => Some("VII"),
+        8 => Some("VIII"),
+        9 => Some("IX"),
+        10 => Some("X"),
+        11 => Some("XI"),
+        12 => Some("XII"),
+        _ => None,
+    }
+}
+
+fn num_to_cn_sequel(n: i32) -> Option<&'static str> {
+    match n {
+        2 => Some("二"),
+        3 => Some("三"),
+        4 => Some("四"),
+        5 => Some("五"),
+        6 => Some("六"),
+        7 => Some("七"),
+        8 => Some("八"),
+        9 => Some("九"),
+        10 => Some("十"),
+        _ => None,
+    }
+}
+
+/// Normalize candidate series base titles (stripping year parens and leading English articles).
+pub fn build_sequel_base_names(raw_candidates: &[&str]) -> Vec<String> {
+    static RE_YEAR_END: OnceLock<Regex> = OnceLock::new();
+    let re_yr = RE_YEAR_END.get_or_init(|| Regex::new(r"\s*[\(\[（【](?:19|20)\d{2}[\)\]）】]\s*$").unwrap());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |s: String| {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() {
+            let key = trimmed.to_lowercase();
+            if seen.insert(key) {
+                out.push(trimmed);
+            }
+        }
+    };
+
+    for &raw in raw_candidates {
+        let cleaned = re_yr.replace(raw.trim(), "").trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        push_unique(cleaned.clone());
+        let lower = cleaned.to_lowercase();
+        for art in ["the ", "a ", "an "] {
+            if lower.starts_with(art) && cleaned.len() > art.len() {
+                push_unique(cleaned[art.len()..].trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Build prioritized TMDB search queries for a standalone sequel corresponding to local `Season s_num` (`>= 2`).
+pub fn build_sequel_search_queries(base_names: &[String], s_num: i32) -> Vec<String> {
+    let mut queries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_q = |q: String| {
+        let t = q.trim().to_string();
+        if !t.is_empty() && seen.insert(t.to_lowercase()) {
+            queries.push(t);
+        }
+    };
+
+    let roman = to_roman_sequel(s_num);
+    let cn = num_to_cn_sequel(s_num);
+
+    for b in base_names {
+        let has_non_ascii = !b.is_ascii();
+        if let Some(r) = roman {
+            push_q(format!("{} {}", b, r));
+        }
+        if has_non_ascii {
+            push_q(format!("{}{}", b, s_num));
+            if let Some(c) = cn {
+                push_q(format!("{}第{}季", b, c));
+            }
+        }
+        push_q(format!("{} {}", b, s_num));
+    }
+    for b in base_names {
+        push_q(b.clone());
+    }
+    queries
+}
+
+fn norm_base_char(c: char) -> Option<char> {
+    if c.is_ascii_alphanumeric() {
+        Some(c.to_ascii_lowercase())
+    } else if !c.is_whitespace()
+        && !matches!(
+            c,
+            ':' | '：' | '-' | '－' | '_' | '.' | '·' | '!' | '！' | '?' | '？' | ',' | '，' | '、' | '\'' | '"'
+        )
+    {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+/// If `title` starts with (or clearly contains) one of `base_names`, return the trailing remainder after the base title.
+fn strip_base_prefix(title: &str, base_names: &[String]) -> Option<String> {
+    static RE_YEAR_END: OnceLock<Regex> = OnceLock::new();
+    let re_yr = RE_YEAR_END.get_or_init(|| Regex::new(r"\s*[\(\[（【](?:19|20)\d{2}[\)\]）】]\s*$").unwrap());
+    let cleaned = re_yr.replace(title.trim(), "").trim().to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut t_norm = String::new();
+    let mut t_end_bytes: Vec<usize> = Vec::new();
+    for (idx, ch) in cleaned.char_indices() {
+        if let Some(nc) = norm_base_char(ch) {
+            t_norm.push(nc);
+            t_end_bytes.push(idx + ch.len_utf8());
+        }
+    }
+    if t_norm.is_empty() {
+        return None;
+    }
+
+    // Try longest normalized base names first
+    let mut bases_sorted: Vec<&String> = base_names.iter().collect();
+    bases_sorted.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+
+    for base in bases_sorted {
+        let b_norm: String = base.chars().filter_map(norm_base_char).collect();
+        if b_norm.is_empty() {
+            continue;
+        }
+        if t_norm.starts_with(&b_norm) {
+            let b_chars = b_norm.chars().count();
+            if let Some(&byte_end) = t_end_bytes.get(b_chars.saturating_sub(1)) {
+                return Some(cleaned[byte_end..].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract an explicit sequel ordinal (`2`, `3`, ...) from the suffix after the base title.
+pub fn extract_sequel_num_from_rem(rem: &str) -> Option<i32> {
+    static RE_CN_SEQ: OnceLock<Regex> = OnceLock::new();
+    static RE_EN_SEQ: OnceLock<Regex> = OnceLock::new();
+    static RE_ARABIC_SEQ: OnceLock<Regex> = OnceLock::new();
+
+    let s = rem.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let re_cn = RE_CN_SEQ.get_or_init(|| Regex::new(r"第([一二三四五六七八九十\d]+)[季部辑篇]").unwrap());
+    if let Some(c) = re_cn.captures(s) {
+        if let Some(n) = cn_num_to_i32(&c[1]) {
+            if (1..=20).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+
+    let re_en = RE_EN_SEQ.get_or_init(|| Regex::new(r"(?i)(?:Season|Series|Part|Vol\.?)\s*(\d{1,2})(?:\b|$)").unwrap());
+    if let Some(c) = re_en.captures(s) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if (1..=20).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+
+    // Strict boundary-checked Roman numerals (longest first so III matches before II / I)
+    const ROMAN_PAIRS: &[(&str, i32)] = &[
+        ("XII", 12), ("XI", 11), ("IX", 9), ("VIII", 8), ("VII", 7),
+        ("VI", 6), ("IV", 4), ("III", 3), ("II", 2), ("X", 10), ("V", 5), ("I", 1),
+    ];
+    let bytes = s.as_bytes();
+    for &(tok, val) in ROMAN_PAIRS {
+        for (pos, _) in s.match_indices(tok) {
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let end = pos + tok.len();
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return Some(val);
+            }
+        }
+    }
+
+    let re_ar = RE_ARABIC_SEQ.get_or_init(|| Regex::new(r"(?:^|[^0-9A-Za-z])([1-9]\d?)(?:[^0-9A-Za-z]|$)").unwrap());
+    if let Some(c) = re_ar.captures(s) {
+        if let Ok(n) = c[1].parse::<i32>() {
+            if (1..=19).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Fast precheck before fetching `/season/1` episodes: verifies base title overlap, sequel ordinal, and year >= `min_year`.
+pub fn sequel_title_precheck(
+    cand: &TMDBMatch,
+    base_names: &[String],
+    target_s: i32,
+    min_year: Option<i32>,
+) -> Option<(bool, i32)> {
+    if cand.media_type != "tv" {
+        return None;
+    }
+
+    let title_rem = strip_base_prefix(&cand.title, base_names);
+    let orig_rem = strip_base_prefix(&cand.original_title, base_names);
+    if title_rem.is_none() && orig_rem.is_none() {
+        return None;
+    }
+
+    let seq_t = title_rem.as_deref().and_then(extract_sequel_num_from_rem);
+    let seq_o = orig_rem.as_deref().and_then(extract_sequel_num_from_rem);
+    if seq_t.is_some() && seq_t != Some(target_s) {
+        return None;
+    }
+    if seq_o.is_some() && seq_o != Some(target_s) {
+        return None;
+    }
+    let seq_matched = seq_t == Some(target_s) || seq_o == Some(target_s);
+
+    let cand_yr = cand.year.trim().parse::<i32>().ok();
+    let mut year_bonus = 0i32;
+    if let (Some(my), Some(cy)) = (min_year, cand_yr) {
+        if cy < my {
+            return None;
+        }
+        if cy > my {
+            year_bonus = 20;
+        }
+    }
+    Some((seq_matched, year_bonus))
+}
+
+/// Score whether `cand` is a valid standalone TMDB sequel TV entry matching local `Season target_s` (`>= 2`).
+pub fn score_sequel_candidate(
+    cand: &TMDBMatch,
+    cand_s1_eps: &HashMap<i32, String>,
+    base_names: &[String],
+    target_s: i32,
+    local_eps: &[i32],
+    min_year: Option<i32>,
+) -> Option<i32> {
+    if cand_s1_eps.is_empty() || local_eps.is_empty() {
+        return None;
+    }
+    let (seq_matched, year_bonus) = sequel_title_precheck(cand, base_names, target_s, min_year)?;
+
+    let fit_cnt = local_eps.iter().filter(|e| cand_s1_eps.contains_key(e)).count();
+    if fit_cnt < local_eps.len() {
+        return None;
+    }
+    let exact_count_bonus = if cand_s1_eps.len() == local_eps.len() { 40 } else { 10 };
+    let seq_bonus = if seq_matched { 80 } else { 0 };
+    let total = 50 + exact_count_bonus + year_bonus + seq_bonus;
+
+    if total >= 100 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// Align multi-season episode numbers and drifted seasons using TMDB metadata:
@@ -1633,6 +1956,31 @@ pub fn prune_empty_dirs(src_dirs: &[PathBuf]) -> Vec<PathBuf> {
     removed
 }
 
+/// Prune empty ancestor directories strictly below `stop_at` (never removes `stop_at` itself).
+pub fn prune_empty_ancestors_below(dirs: &[PathBuf], stop_at: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let stop_key = path_key(stop_at);
+    for d in dirs {
+        let mut cur_opt = d.parent().map(|p| p.to_path_buf());
+        while let Some(cur) = cur_opt {
+            if path_key(&cur) == stop_key || !cur.starts_with(stop_at) {
+                break;
+            }
+            let is_empty = fs::read_dir(&cur)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(false);
+            if is_empty && fs::remove_dir(&cur).is_ok() {
+                let next_parent = cur.parent().map(|p| p.to_path_buf());
+                removed.push(cur);
+                cur_opt = next_parent;
+            } else {
+                break;
+            }
+        }
+    }
+    removed
+}
+
 
 pub fn append_rename_history(history_path: &Path, moves: &[(PathBuf, PathBuf)]) {
     if moves.is_empty() {
@@ -2182,5 +2530,80 @@ mod tests {
         assert_eq!(q1, q2);
         assert_eq!(qm, "Gekijouban Gintama - Shinyaku Benizakura Hen");
         assert_eq!(gm, "movie");
+    }
+
+    #[test]
+    fn test_dir_looks_like_tv_cases() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("tmdb_renamer_tv_hint_{}", stamp));
+        let tv_seasons = root.join("SeriesA").join("Season 01");
+        let movie_dir = root.join("MovieA");
+        fs::create_dir_all(&tv_seasons).unwrap();
+        fs::create_dir_all(&movie_dir).unwrap();
+        fs::write(tv_seasons.join("ep01.mkv"), b"").unwrap();
+        fs::write(movie_dir.join("MovieA.2020.1080p.mkv"), b"").unwrap();
+
+        assert!(dir_looks_like_tv(&root.join("SeriesA")));
+        assert!(!dir_looks_like_tv(&movie_dir));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sequel_queries_and_scoring() {
+        let bases = build_sequel_base_names(&["地球脉动 (2006)", "Planet Earth"]);
+        assert_eq!(bases, vec!["地球脉动".to_string(), "Planet Earth".to_string()]);
+
+        let qs2 = build_sequel_search_queries(&bases, 2);
+        assert!(qs2.contains(&"地球脉动 II".to_string()));
+        assert!(qs2.contains(&"地球脉动2".to_string()));
+        assert!(qs2.contains(&"地球脉动第二季".to_string()));
+        assert!(qs2.contains(&"Planet Earth II".to_string()));
+
+        let pe2 = TMDBMatch {
+            tmdb_id: 68595,
+            media_type: "tv".into(),
+            title: "地球脉动 II".into(),
+            original_title: "Planet Earth II".into(),
+            year: "2016".into(),
+            overview: String::new(),
+        };
+        let pe3 = TMDBMatch {
+            tmdb_id: 116156,
+            media_type: "tv".into(),
+            title: "地球脉动 III".into(),
+            original_title: "Planet Earth III".into(),
+            year: "2023".into(),
+            overview: String::new(),
+        };
+        let s1_pe2: HashMap<i32, String> = (1..=6).map(|i| (i, format!("Ep{}", i))).collect();
+        let s1_pe3: HashMap<i32, String> = (1..=8).map(|i| (i, format!("Ep{}", i))).collect();
+
+        let local_s2: Vec<i32> = (1..=6).collect();
+        let local_s3: Vec<i32> = (1..=8).collect();
+
+        // Looking for Season 2: PE II scores high, PE III is rejected (III != 2)
+        assert!(score_sequel_candidate(&pe2, &s1_pe2, &bases, 2, &local_s2, Some(2006)).is_some());
+        assert!(score_sequel_candidate(&pe3, &s1_pe3, &bases, 2, &local_s2, Some(2006)).is_none());
+
+        // Looking for Season 3: PE III scores high, PE II is rejected (II != 3 and 2016 == min_year fits <=)
+        assert!(score_sequel_candidate(&pe3, &s1_pe3, &bases, 3, &local_s3, Some(2016)).is_some());
+        assert!(score_sequel_candidate(&pe2, &s1_pe2, &bases, 3, &local_s3, Some(2016)).is_none());
+
+        // Blue Planet II without spaces in Chinese title ("蓝色星球2")
+        let bp_bases = build_sequel_base_names(&["蓝色星球 (2001)", "The Blue Planet"]);
+        assert!(bp_bases.contains(&"Blue Planet".to_string()));
+        let bp2 = TMDBMatch {
+            tmdb_id: 74313,
+            media_type: "tv".into(),
+            title: "蓝色星球2".into(),
+            original_title: "Blue Planet II".into(),
+            year: "2017".into(),
+            overview: String::new(),
+        };
+        let s1_bp2: HashMap<i32, String> = (1..=7).map(|i| (i, format!("Ep{}", i))).collect();
+        assert!(score_sequel_candidate(&bp2, &s1_bp2, &bp_bases, 2, &(1..=7).collect::<Vec<_>>(), Some(2001)).is_some());
     }
 }

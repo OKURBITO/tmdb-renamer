@@ -24,10 +24,13 @@ mod gui {
     use tmdb_renamer::config::AppConfig;
     use tmdb_renamer::parser_rules::{
         append_rename_history, attach_episode_titles, attach_season_names, build_plan_items,
-        clean_file_group_query, clean_query_name, detect_season_in_text, find_collision_map,
-        infer_merged_folder_seasons, is_extra_rel_with_custom, is_media_filename,
-        is_special_folder_name, norm_path_str, path_key, prune_empty_dirs, reconcile_tv_episodes,
-        safe_move, validate_all_plans, FolderPlan, ItemKind, RenameItem,
+        build_sequel_base_names, build_sequel_search_queries, clean_file_group_query,
+        clean_query_name, detect_season_in_text, dir_looks_like_tv, find_collision_map,
+        find_item_collisions, infer_merged_folder_seasons, is_extra_rel_with_custom,
+        is_media_filename, is_special_folder_name, norm_path_str, path_key,
+        prune_empty_ancestors_below, prune_empty_dirs, reconcile_tv_episodes, safe_move,
+        score_sequel_candidate, sequel_title_precheck, validate_all_plans, FolderPlan, ItemKind,
+        RenameItem,
     };
     use tmdb_renamer::tmdb_client::{TMDBClient, TMDBMatch};
 
@@ -299,6 +302,9 @@ mod gui {
                 }
                 if let Some(sf) = it.dst.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
                     if sf.starts_with("Season ") && sf != "Season 00" {
+                        if sf != "Season 01" {
+                            return true;
+                        }
                         seasons.insert(sf.to_string());
                         if seasons.len() > 1 {
                             return true;
@@ -308,6 +314,360 @@ mod gui {
             }
         }
         main_count > 12
+    }
+
+    fn resolve_dir_guessed_type(dir: &Path, guessed_type: String) -> String {
+        if guessed_type == "auto" && dir_looks_like_tv(dir) {
+            "tv".to_string()
+        } else {
+            guessed_type
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_and_finalize_tv_plan(
+        client: &TMDBClient,
+        mut mp: FolderPlan,
+        archive_extras: bool,
+        ex_opt: Option<&Path>,
+        append_ep_title: bool,
+        append_season_name: bool,
+        custom_extra_dirs: &[String],
+        warnings: &mut Vec<String>,
+    ) -> Vec<FolderPlan> {
+        if mp.tmdb_id == 0 || mp.media_type != "tv" || mp.items.is_empty() {
+            return vec![mp];
+        }
+
+        // Step 1: Reconcile continuous episodes, drifted seasons, split-cour & S00 overflow.
+        if mp.season_override.is_none()
+            && mp.folder_season_overrides.is_empty()
+            && (append_ep_title || should_reconcile_tv(&mp.items))
+        {
+            let old_items = std::mem::take(&mut mp.items);
+            let (new_items, new_cols, w) = reconcile_tv_episodes(
+                old_items,
+                |tid| client.get_seasons_names(tid),
+                |tid, s| client.get_season_episodes(tid, s),
+                mp.tmdb_id,
+            );
+            mp.items = new_items;
+            mp.collisions = new_cols;
+            if let Some(msg) = w {
+                warnings.push(format!("{}: {}", mp.display_title, msg));
+            }
+        }
+
+        let mut out_splits: Vec<FolderPlan> = Vec::new();
+
+        // Step 2: Detect remaining local Season >= 2 absent on primary TMDB show (e.g. documentaries split per season on TMDB).
+        if mp.season_override.is_none() && mp.folder_season_overrides.is_empty() {
+            if let Ok(meta) = client.get_tv_meta(mp.tmdb_id) {
+                let tmdb_seasons: HashSet<i32> = meta.seasons.keys().copied().filter(|&k| k > 0).collect();
+                if !tmdb_seasons.is_empty() {
+                    let re_tok = regex::Regex::new(r"S(\d{2})E(\d{2,4})").unwrap();
+                    let mut item_season: Vec<Option<i32>> = vec![None; mp.items.len()];
+                    let mut unmatched: BTreeMap<i32, Vec<(usize, i32)>> = BTreeMap::new();
+
+                    for (idx, it) in mp.items.iter().enumerate() {
+                        if it.kind == ItemKind::Main {
+                            if let Some(bn) = it.dst.file_name().and_then(|s| s.to_str()) {
+                                if let Some(c) = re_tok.captures(bn) {
+                                    if let (Ok(sn), Ok(epn)) = (c[1].parse::<i32>(), c[2].parse::<i32>()) {
+                                        item_season[idx] = Some(sn);
+                                        if sn >= 2 && !tmdb_seasons.contains(&sn) {
+                                            unmatched.entry(sn).or_default().push((idx, epn));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !unmatched.is_empty() {
+                        let base_names = build_sequel_base_names(&[
+                            mp.query.as_str(),
+                            mp.display_title.as_str(),
+                            meta.title.as_str(),
+                            meta.original_title.as_str(),
+                        ]);
+                        let mut used_ids: HashSet<i64> = HashSet::from([mp.tmdb_id]);
+                        let mut min_year: Option<i32> = meta.year.trim().parse::<i32>().ok();
+                        let mut search_cache: HashMap<String, Vec<TMDBMatch>> = HashMap::new();
+                        let mut won_splits: Vec<(i32, TMDBMatch, Vec<usize>)> = Vec::new();
+
+                        for (s_num, pairs) in unmatched {
+                            let mut ep_set = BTreeSet::new();
+                            let mut idxs = Vec::new();
+                            for (i, e) in pairs {
+                                idxs.push(i);
+                                if e > 0 {
+                                    ep_set.insert(e);
+                                }
+                            }
+                            let local_eps: Vec<i32> = ep_set.into_iter().collect();
+                            if local_eps.is_empty() {
+                                continue;
+                            }
+
+                            let queries = build_sequel_search_queries(&base_names, s_num);
+                            let mut best_cand: Option<(i32, TMDBMatch)> = None;
+                            let mut checked_ids: HashSet<i64> = HashSet::new();
+
+                            for q in queries {
+                                let results = if let Some(cached) = search_cache.get(&q) {
+                                    cached.clone()
+                                } else {
+                                    match client.search(&q, "tv", None) {
+                                        Ok(list) => {
+                                            search_cache.insert(q.clone(), list.clone());
+                                            list
+                                        }
+                                        Err(_) => continue,
+                                    }
+                                };
+
+                                for cand in results {
+                                    if used_ids.contains(&cand.tmdb_id) || !checked_ids.insert(cand.tmdb_id) {
+                                        continue;
+                                    }
+                                    if sequel_title_precheck(&cand, &base_names, s_num, min_year).is_none() {
+                                        continue;
+                                    }
+                                    if let Ok(s1_eps) = client.get_season_episodes(cand.tmdb_id, 1) {
+                                        if let Some(sc) = score_sequel_candidate(
+                                            &cand,
+                                            &s1_eps,
+                                            &base_names,
+                                            s_num,
+                                            &local_eps,
+                                            min_year,
+                                        ) {
+                                            if best_cand.as_ref().map(|(bs, _)| sc > *bs).unwrap_or(true) {
+                                                best_cand = Some((sc, cand));
+                                            }
+                                        }
+                                    }
+                                }
+                                if best_cand.as_ref().map(|(bs, _)| *bs >= 170).unwrap_or(false) {
+                                    break;
+                                }
+                            }
+
+                            if let Some((_, win)) = best_cand {
+                                used_ids.insert(win.tmdb_id);
+                                if let Ok(cy) = win.year.trim().parse::<i32>() {
+                                    min_year = Some(cy);
+                                }
+                                won_splits.push((s_num, win, idxs));
+                            }
+                        }
+
+                        if !won_splits.is_empty() {
+                            let mut removed_src_keys: HashSet<String> = HashSet::new();
+                            let mut split_sub_keys: HashSet<String> = HashSet::new();
+                            let mut all_used_subdirs = mp.src_files.is_empty();
+
+                            let candidate_subdirs: Vec<PathBuf> = if mp.src_dirs.len() > 1 {
+                                mp.src_dirs.clone()
+                            } else {
+                                fs::read_dir(&mp.src_dir)
+                                    .ok()
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .map(|e| e.path())
+                                    .filter(|p| {
+                                        p.is_dir()
+                                            && !p
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("")
+                                                .starts_with('.')
+                                    })
+                                    .collect()
+                            };
+
+                            for (s_num, win, idxs) in won_splits {
+                                let s_srcs: Vec<PathBuf> = idxs.iter().map(|&i| mp.items[i].src.clone()).collect();
+                                let dedicated_sub = candidate_subdirs.iter().find(|sd| {
+                                    s_srcs.iter().all(|p| p.starts_with(sd))
+                                        && mp.items.iter().enumerate().all(|(j, it)| {
+                                            !it.src.starts_with(sd)
+                                                || item_season[j].map(|sn| sn == s_num).unwrap_or(true)
+                                        })
+                                });
+
+                                let mut seq_plan = if let Some(sd) = dedicated_sub {
+                                    let sd_key = path_key(sd);
+                                    split_sub_keys.insert(sd_key);
+                                    for it in &mp.items {
+                                        if it.src.starts_with(sd) {
+                                            removed_src_keys.insert(path_key(&it.src));
+                                        }
+                                    }
+                                    let sd_name = sd.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                    FolderPlan {
+                                        src_dir: sd.clone(),
+                                        src_dirs: vec![sd.clone()],
+                                        src_files: Vec::new(),
+                                        target_parent_dir: mp.target_parent_dir.clone(),
+                                        folder_name: format!("{} / {}", mp.folder_name, sd_name),
+                                        query: win.title.clone(),
+                                        year_hint: if win.year.is_empty() {
+                                            None
+                                        } else {
+                                            Some(win.year.clone())
+                                        },
+                                        media_type: "tv".to_string(),
+                                        display_title: win.display_name(),
+                                        tmdb_id: win.tmdb_id,
+                                        season_override: Some(1),
+                                        folder_season_overrides: BTreeMap::new(),
+                                        items: Vec::new(),
+                                        collisions: Vec::new(),
+                                        status: String::new(),
+                                        executed: false,
+                                    }
+                                } else {
+                                    all_used_subdirs = false;
+                                    for p in &s_srcs {
+                                        removed_src_keys.insert(path_key(p));
+                                    }
+                                    FolderPlan {
+                                        src_dir: mp.src_dir.clone(),
+                                        src_dirs: vec![mp.src_dir.clone()],
+                                        src_files: s_srcs,
+                                        target_parent_dir: mp.target_parent_dir.clone(),
+                                        folder_name: format!("{} [S{:02}]", mp.folder_name, s_num),
+                                        query: win.title.clone(),
+                                        year_hint: if win.year.is_empty() {
+                                            None
+                                        } else {
+                                            Some(win.year.clone())
+                                        },
+                                        media_type: "tv".to_string(),
+                                        display_title: win.display_name(),
+                                        tmdb_id: win.tmdb_id,
+                                        season_override: Some(1),
+                                        folder_season_overrides: BTreeMap::new(),
+                                        items: Vec::new(),
+                                        collisions: Vec::new(),
+                                        status: String::new(),
+                                        executed: false,
+                                    }
+                                };
+
+                                let (mut si, mut scols) = build_plan_items(
+                                    &seq_plan,
+                                    archive_extras,
+                                    ex_opt,
+                                    false,
+                                    custom_extra_dirs,
+                                );
+                                if let Some(w) = finalize_tv_plan_items(
+                                    client,
+                                    &mut si,
+                                    &mut scols,
+                                    seq_plan.tmdb_id,
+                                    seq_plan.season_override,
+                                    false,
+                                    append_ep_title,
+                                    append_season_name,
+                                ) {
+                                    warnings.push(format!("{}: {}", seq_plan.display_title, w));
+                                }
+                                seq_plan.status = if !scols.is_empty() {
+                                    format!("⚠ 命名冲突 ({})", scols.len())
+                                } else if si.is_empty() {
+                                    "⚠ 未识别到媒体文件".to_string()
+                                } else {
+                                    "就绪 (独立续作)".to_string()
+                                };
+                                seq_plan.items = si;
+                                seq_plan.collisions = scols;
+                                out_splits.push(seq_plan);
+                            }
+
+                            mp.items.retain(|it| !removed_src_keys.contains(&path_key(&it.src)));
+                            mp.collisions = find_item_collisions(&mp.items);
+
+                            let has_loose_root_media = fs::read_dir(&mp.src_dir)
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .any(|e| {
+                                    let p = e.path();
+                                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                    p.is_file() && !n.starts_with('.') && is_media_filename(n)
+                                });
+
+                            if all_used_subdirs && !has_loose_root_media {
+                                if mp.src_dirs.len() > 1 {
+                                    mp.src_dirs.retain(|d| !split_sub_keys.contains(&path_key(d)));
+                                    if let Some(first) = mp.src_dirs.first() {
+                                        mp.src_dir = first.clone();
+                                    }
+                                } else {
+                                    let rem_dirs: Vec<PathBuf> = candidate_subdirs
+                                        .into_iter()
+                                        .filter(|d| !split_sub_keys.contains(&path_key(d)))
+                                        .collect();
+                                    if !rem_dirs.is_empty() {
+                                        mp.src_dirs = rem_dirs;
+                                    }
+                                }
+                            } else {
+                                mp.src_files = mp.items.iter().map(|it| it.src.clone()).collect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Attach episode titles & optional season names for remaining parent items.
+        if !mp.items.is_empty() {
+            if append_ep_title {
+                let old_items = std::mem::take(&mut mp.items);
+                let (new_items, new_cols, w) = attach_episode_titles(
+                    old_items,
+                    |tid, s| client.get_season_episodes(tid, s),
+                    mp.tmdb_id,
+                );
+                mp.items = new_items;
+                mp.collisions = new_cols;
+                if let Some(msg) = w {
+                    warnings.push(format!("{}: {}", mp.display_title, msg));
+                }
+            }
+            if append_season_name {
+                let old_items = std::mem::take(&mut mp.items);
+                let (new_items, new_cols, w) = attach_season_names(
+                    old_items,
+                    |tid| client.get_seasons_names(tid),
+                    mp.tmdb_id,
+                );
+                mp.items = new_items;
+                mp.collisions = new_cols;
+                if let Some(msg) = w {
+                    warnings.push(format!("{}: {}", mp.display_title, msg));
+                }
+            }
+            if !mp.collisions.is_empty() {
+                mp.status = format!("⚠ 命名冲突 ({})", mp.collisions.len());
+            } else if mp.status.starts_with("⚠ 未识别到媒体文件") {
+                mp.status = "就绪".to_string();
+            }
+        }
+
+        let mut res = Vec::new();
+        if !mp.items.is_empty() || out_splits.is_empty() {
+            res.push(mp);
+        }
+        res.extend(out_splits);
+        res
     }
 
     fn finalize_tv_plan_items(
@@ -651,7 +1011,8 @@ mod gui {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                    let (query, year_hint, raw_type) = clean_query_name(&fname);
+                    let guessed_type = resolve_dir_guessed_type(&media_dir, raw_type);
                     let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                     targets.push(ScanTarget {
                         src_dir: media_dir.clone(),
@@ -679,7 +1040,8 @@ mod gui {
                         if fname.starts_with('.') {
                             continue;
                         }
-                        let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                        let (query, year_hint, raw_type) = clean_query_name(&fname);
+                        let guessed_type = resolve_dir_guessed_type(&d, raw_type);
                         targets.push(ScanTarget {
                             src_dir: d.clone(),
                             src_dirs: vec![d],
@@ -726,13 +1088,14 @@ mod gui {
                     }
 
                     if work_dirs.is_empty() && loose_media.is_empty() {
-                        // Single series made up of Season/OVA/SP subfolders (e.g. Komi-san S1/S2, One Piece Season 01..22)
+                        // Single series made up of Season/OVA/SP subfolders
                         let fname = media_dir
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
                             .to_string();
-                        let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                        let (query, year_hint, raw_type) = clean_query_name(&fname);
+                        let guessed_type = resolve_dir_guessed_type(&media_dir, raw_type);
                         let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                         targets.push(ScanTarget {
                             src_dir: media_dir.clone(),
@@ -747,7 +1110,8 @@ mod gui {
                     } else {
                         for d in &work_dirs {
                             let fname = d.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                            let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                            let (query, year_hint, raw_type) = clean_query_name(&fname);
+                            let guessed_type = resolve_dir_guessed_type(d, raw_type);
                             targets.push(ScanTarget {
                                 src_dir: d.clone(),
                                 src_dirs: vec![d.clone()],
@@ -765,7 +1129,8 @@ mod gui {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                            let (query, year_hint, raw_type) = clean_query_name(&fname);
+                            let guessed_type = if raw_type == "auto" { "tv".to_string() } else { raw_type };
                             targets.push(ScanTarget {
                                 src_dir: media_dir.clone(),
                                 src_dirs: season_dirs.clone(),
@@ -1092,29 +1457,27 @@ mod gui {
                     };
                 }
 
-                for mp in &mut merged_plans {
+                let mut finalized_plans: Vec<FolderPlan> = Vec::with_capacity(merged_plans.len());
+                for mp in merged_plans {
                     if mp.tmdb_id != 0 && mp.media_type == "tv" && !mp.items.is_empty() {
-                        if let Some(w) = finalize_tv_plan_items(
+                        finalized_plans.extend(split_and_finalize_tv_plan(
                             &client,
-                            &mut mp.items,
-                            &mut mp.collisions,
-                            mp.tmdb_id,
-                            mp.season_override,
-                            !mp.folder_season_overrides.is_empty(),
+                            mp,
+                            archive_extras,
+                            ex_opt,
                             append_ep_title,
                             append_season_name,
-                        ) {
-                            warnings.push(format!("{}: {}", mp.display_title, w));
-                        }
-                        if !mp.collisions.is_empty() {
-                            mp.status = format!("⚠ 命名冲突 ({})", mp.collisions.len());
-                        }
+                            &custom_extra_dirs,
+                            &mut warnings,
+                        ));
+                    } else {
+                        finalized_plans.push(mp);
                     }
                 }
 
-                validate_all_plans(&mut merged_plans, true);
+                validate_all_plans(&mut finalized_plans, true);
                 let _ = tx.send(WorkerMsg::ScanDone {
-                    plans: merged_plans,
+                    plans: finalized_plans,
                     warnings,
                 });
                 ctx.request_repaint();
@@ -1376,6 +1739,7 @@ mod gui {
                     }
                     let pruned = prune_empty_dirs(&p.src_dirs);
                     removed_dirs.extend(pruned);
+                    removed_dirs.extend(prune_empty_ancestors_below(&p.src_dirs, &p.target_parent_dir));
                     p.executed = true;
                     p.status = if plan_errs == 0 {
                         "已完成".to_string()

@@ -31,13 +31,21 @@ impl TMDBMatch {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TvMeta {
+    pub title: String,
+    pub original_title: String,
+    pub year: String,
+    pub seasons: HashMap<i32, String>,
+}
+
 #[derive(Clone)]
 pub struct TMDBClient {
     credential: String,
     agent: ureq::Agent,
     max_retries: usize,
     season_cache: Arc<Mutex<HashMap<(i64, i32), HashMap<i32, String>>>>,
-    tv_seasons_cache: Arc<Mutex<HashMap<i64, HashMap<i32, String>>>>,
+    tv_meta_cache: Arc<Mutex<HashMap<i64, TvMeta>>>,
 }
 
 impl TMDBClient {
@@ -50,7 +58,7 @@ impl TMDBClient {
         let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
-            .user_agent("TMDB-Media-Renamer-RS/2.2");
+            .user_agent("TMDB-Media-Renamer-RS/2.3");
 
         #[cfg(windows)]
         {
@@ -71,7 +79,7 @@ impl TMDBClient {
             agent: builder.build(),
             max_retries: 2,
             season_cache: Arc::new(Mutex::new(HashMap::new())),
-            tv_seasons_cache: Arc::new(Mutex::new(HashMap::new())),
+            tv_meta_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -136,9 +144,9 @@ impl TMDBClient {
         Ok(data.get("images").is_some())
     }
 
-    /// Fetch {season_number: season_name} for a TV show (cached on success or 404).
-    pub fn get_seasons_names(&self, tmdb_id: i64) -> Result<HashMap<i32, String>, String> {
-        if let Ok(cache) = self.tv_seasons_cache.lock() {
+    /// Fetch cached TV show metadata and `{season_number: season_name}` (cached on success or 404).
+    pub fn get_tv_meta(&self, tmdb_id: i64) -> Result<TvMeta, String> {
+        if let Ok(cache) = self.tv_meta_cache.lock() {
             if let Some(hit) = cache.get(&tmdb_id) {
                 return Ok(hit.clone());
             }
@@ -148,12 +156,35 @@ impl TMDBClient {
         let data = match self.get_json(&path, &[("language", "zh-CN")]) {
             Ok(v) => v,
             Err(e) if e == "HTTP 404" => {
-                if let Ok(mut cache) = self.tv_seasons_cache.lock() {
-                    cache.insert(tmdb_id, HashMap::new());
+                let empty = TvMeta::default();
+                if let Ok(mut cache) = self.tv_meta_cache.lock() {
+                    cache.insert(tmdb_id, empty.clone());
                 }
-                return Ok(HashMap::new());
+                return Ok(empty);
             }
             Err(e) => return Err(e),
+        };
+
+        let title = data
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let original_title = data
+            .get("original_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let date_str = data
+            .get("first_air_date")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let year = if date_str.len() >= 4 {
+            date_str[..4].to_string()
+        } else {
+            String::new()
         };
 
         let mut mapping = HashMap::new();
@@ -171,10 +202,21 @@ impl TMDBClient {
             }
         }
 
-        if let Ok(mut cache) = self.tv_seasons_cache.lock() {
-            cache.insert(tmdb_id, mapping.clone());
+        let meta = TvMeta {
+            title,
+            original_title,
+            year,
+            seasons: mapping,
+        };
+        if let Ok(mut cache) = self.tv_meta_cache.lock() {
+            cache.insert(tmdb_id, meta.clone());
         }
-        Ok(mapping)
+        Ok(meta)
+    }
+
+    /// Fetch {season_number: season_name} for a TV show (cached on success or 404).
+    pub fn get_seasons_names(&self, tmdb_id: i64) -> Result<HashMap<i32, String>, String> {
+        self.get_tv_meta(tmdb_id).map(|m| m.seasons)
     }
 
     pub fn get_season_episodes(
@@ -317,6 +359,11 @@ impl TMDBClient {
                     year: yr,
                     overview,
                 });
+            }
+        }
+        if let Some(yr) = year {
+            if endpoint == "/search/multi" {
+                results.sort_by_key(|m| if m.year == yr { 0 } else { 1 });
             }
         }
         Ok(results)
