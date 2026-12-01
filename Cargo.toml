@@ -1,6 +1,6 @@
 [package]
 name = "tmdb_renamer"
-version = "2.2.2"
+version = "2.3.0"
 edition = "2021"
 description = "TMDB Media Library Smart Renamer (Windows Single-File GUI)"
 

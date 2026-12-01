@@ -12,7 +12,7 @@ pub struct AppConfig {
     pub archive_extras: bool,
     pub append_ep_title: bool,
     pub append_season_name: bool,
-    pub scan_mode: String,  // "batch" | "single"
+    pub scan_mode: String,  // "auto" | "batch" | "single"
     pub media_type: String, // "auto" | "tv" | "movie"
     pub dark_mode: bool,
     pub custom_extra_dirs: Vec<String>,
@@ -28,7 +28,7 @@ impl Default for AppConfig {
             archive_extras: true,
             append_ep_title: false,
             append_season_name: false,
-            scan_mode: "batch".to_string(),
+            scan_mode: "auto".to_string(),
             media_type: "auto".to_string(),
             dark_mode: true,
             custom_extra_dirs: Vec::new(),

@@ -6,7 +6,7 @@
   "archive_extras": true,
   "append_ep_title": false,
   "append_season_name": false,
-  "scan_mode": "batch",
+  "scan_mode": "auto",
   "media_type": "auto",
   "dark_mode": true,
   "custom_extra_dirs": []

@@ -14,7 +14,7 @@ fn main() -> eframe::Result<()> {
 mod gui {
     use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
     use egui_extras::{Column, TableBuilder};
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -23,8 +23,10 @@ mod gui {
 
     use tmdb_renamer::config::AppConfig;
     use tmdb_renamer::parser_rules::{
-        append_rename_history, attach_episode_titles, attach_season_names, build_multi_folder_items, clean_query_name,
-        find_collision_map, norm_path_str, path_key, prune_empty_dirs, reconcile_tv_episodes,
+        append_rename_history, attach_episode_titles, attach_season_names, build_plan_items,
+        clean_file_group_query, clean_query_name, detect_season_in_text, find_collision_map,
+        infer_merged_folder_seasons, is_extra_rel_with_custom, is_media_filename,
+        is_special_folder_name, norm_path_str, path_key, prune_empty_dirs, reconcile_tv_episodes,
         safe_move, validate_all_plans, FolderPlan, ItemKind, RenameItem,
     };
     use tmdb_renamer::tmdb_client::{TMDBClient, TMDBMatch};
@@ -314,6 +316,7 @@ mod gui {
         collisions: &mut Vec<String>,
         tmdb_id: i64,
         season_override: Option<i32>,
+        has_folder_overrides: bool,
         append_ep_title: bool,
         append_season_name: bool,
     ) -> Option<String> {
@@ -321,7 +324,10 @@ mod gui {
             return None;
         }
         let mut warns: Vec<String> = Vec::new();
-        if season_override.is_none() && (append_ep_title || should_reconcile_tv(items)) {
+        if season_override.is_none()
+            && !has_folder_overrides
+            && (append_ep_title || should_reconcile_tv(items))
+        {
             let old_items = std::mem::take(items);
             let (new_items, new_cols, w) = reconcile_tv_episodes(
                 old_items,
@@ -373,6 +379,9 @@ mod gui {
         query: String,
         season_override: Option<i32>,
         season_input: i32,
+        subfolders: Vec<(String, String)>, // (display_name, path_key)
+        folder_season_overrides: BTreeMap<String, Option<i32>>,
+        folder_season_inputs: BTreeMap<String, i32>,
         current_match: Option<TMDBMatch>,
         searching: bool,
         matches: Vec<TMDBMatch>,
@@ -622,9 +631,39 @@ mod gui {
             let tx = self.tx.clone();
 
             thread::spawn(move || {
-                let mut targets: Vec<PathBuf> = if mode == "single" {
-                    vec![media_dir.clone()]
-                } else {
+                struct ScanTarget {
+                    src_dir: PathBuf,
+                    src_dirs: Vec<PathBuf>,
+                    src_files: Vec<PathBuf>,
+                    target_parent_dir: PathBuf,
+                    folder_name: String,
+                    query: String,
+                    year_hint: Option<String>,
+                    guessed_type: String,
+                }
+
+                let mut targets: Vec<ScanTarget> = Vec::new();
+                let mut auto_single_loose_candidate = false;
+
+                if mode == "single" {
+                    let fname = media_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                    let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                    targets.push(ScanTarget {
+                        src_dir: media_dir.clone(),
+                        src_dirs: vec![media_dir.clone()],
+                        src_files: Vec::new(),
+                        target_parent_dir: parent_dir,
+                        folder_name: fname,
+                        query,
+                        year_hint,
+                        guessed_type,
+                    });
+                } else if mode == "batch" {
                     let mut dirs = Vec::new();
                     if let Ok(rd) = fs::read_dir(&media_dir) {
                         for entry in rd.flatten() {
@@ -635,8 +674,141 @@ mod gui {
                         }
                     }
                     dirs.sort();
-                    dirs
-                };
+                    for d in dirs {
+                        let fname = d.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        if fname.starts_with('.') {
+                            continue;
+                        }
+                        let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                        targets.push(ScanTarget {
+                            src_dir: d.clone(),
+                            src_dirs: vec![d],
+                            src_files: Vec::new(),
+                            target_parent_dir: media_dir.clone(),
+                            folder_name: fname,
+                            query,
+                            year_hint,
+                            guessed_type,
+                        });
+                    }
+                } else {
+                    // Auto mode: detect whether media_dir contains one work, multi-work folders, or loose multi-work files
+                    let mut raw_dirs = Vec::new();
+                    let mut loose_media: Vec<PathBuf> = Vec::new();
+                    if let Ok(rd) = fs::read_dir(&media_dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            if name.starts_with('.') {
+                                continue;
+                            }
+                            if p.is_dir() {
+                                if !is_extra_rel_with_custom(&[name.to_string(), "x".to_string()], &custom_extra_dirs) {
+                                    raw_dirs.push(p);
+                                }
+                            } else if p.is_file() && is_media_filename(name) {
+                                loose_media.push(p);
+                            }
+                        }
+                    }
+                    raw_dirs.sort();
+                    loose_media.sort();
+
+                    let mut season_dirs = Vec::new();
+                    let mut work_dirs = Vec::new();
+                    for d in raw_dirs {
+                        let d_name = d.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if detect_season_in_text(d_name).is_some() || is_special_folder_name(d_name) {
+                            season_dirs.push(d);
+                        } else {
+                            work_dirs.push(d);
+                        }
+                    }
+
+                    if work_dirs.is_empty() && loose_media.is_empty() {
+                        // Single series made up of Season/OVA/SP subfolders (e.g. Komi-san S1/S2, One Piece Season 01..22)
+                        let fname = media_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                        let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                        targets.push(ScanTarget {
+                            src_dir: media_dir.clone(),
+                            src_dirs: vec![media_dir.clone()],
+                            src_files: Vec::new(),
+                            target_parent_dir: parent_dir,
+                            folder_name: fname,
+                            query,
+                            year_hint,
+                            guessed_type,
+                        });
+                    } else {
+                        for d in &work_dirs {
+                            let fname = d.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                            let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                            targets.push(ScanTarget {
+                                src_dir: d.clone(),
+                                src_dirs: vec![d.clone()],
+                                src_files: Vec::new(),
+                                target_parent_dir: media_dir.clone(),
+                                folder_name: fname,
+                                query,
+                                year_hint,
+                                guessed_type,
+                            });
+                        }
+                        if !season_dirs.is_empty() {
+                            let fname = media_dir
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let (query, year_hint, guessed_type) = clean_query_name(&fname);
+                            targets.push(ScanTarget {
+                                src_dir: media_dir.clone(),
+                                src_dirs: season_dirs.clone(),
+                                src_files: Vec::new(),
+                                target_parent_dir: media_dir.clone(),
+                                folder_name: fname,
+                                query,
+                                year_hint,
+                                guessed_type,
+                            });
+                        }
+                        if !loose_media.is_empty() {
+                            let mut loose_groups: BTreeMap<String, (String, Option<String>, String, Vec<PathBuf>)> = BTreeMap::new();
+                            for fp in loose_media {
+                                let fn_s = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                let (q, yr, g) = clean_file_group_query(fn_s);
+                                let gk = format!("{}|{}", q.to_lowercase(), yr.as_deref().unwrap_or(""));
+                                let entry = loose_groups
+                                    .entry(gk)
+                                    .or_insert_with(|| (q.clone(), yr.clone(), g.clone(), Vec::new()));
+                                if entry.2 == "auto" && g != "auto" {
+                                    entry.2 = g;
+                                }
+                                entry.3.push(fp);
+                            }
+                            if work_dirs.is_empty() && season_dirs.is_empty() && loose_groups.len() == 1 {
+                                auto_single_loose_candidate = true;
+                            }
+                            for (_k, (q, yr, g, files)) in loose_groups {
+                                targets.push(ScanTarget {
+                                    src_dir: media_dir.clone(),
+                                    src_dirs: vec![media_dir.clone()],
+                                    src_files: files,
+                                    target_parent_dir: media_dir.clone(),
+                                    folder_name: q.clone(),
+                                    query: q,
+                                    year_hint: yr,
+                                    guessed_type: g,
+                                });
+                            }
+                        }
+                    }
+                }
 
                 let total = targets.len();
                 let mut plans: Vec<FolderPlan> = Vec::new();
@@ -647,27 +819,20 @@ mod gui {
                     Some(extras_dir.as_path())
                 };
 
-                for (idx, src_dir) in targets.drain(..).enumerate() {
-                    let fname = src_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let (query, yr, guessed) = clean_query_name(&fname);
+                for (idx, tgt) in targets.drain(..).enumerate() {
                     let qtype = if mtype_pref == "auto" {
-                        guessed.as_str()
+                        tgt.guessed_type.as_str()
                     } else {
                         mtype_pref.as_str()
                     };
-                    let parent_dir = src_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
 
                     let search_res = (|| -> Result<Vec<TMDBMatch>, String> {
-                        let mut m = client.search(&query, qtype, yr.as_deref())?;
-                        if m.is_empty() && yr.is_some() {
-                            m = client.search(&query, qtype, None)?;
+                        let mut m = client.search(&tgt.query, qtype, tgt.year_hint.as_deref())?;
+                        if m.is_empty() && tgt.year_hint.is_some() {
+                            m = client.search(&tgt.query, qtype, None)?;
                         }
                         if m.is_empty() && qtype != "auto" {
-                            m = client.search(&query, "auto", None)?;
+                            m = client.search(&tgt.query, "auto", None)?;
                         }
                         Ok(m)
                     })();
@@ -675,16 +840,18 @@ mod gui {
                     match search_res {
                         Err(ex) => {
                             plans.push(FolderPlan {
-                                src_dir: src_dir.clone(),
-                                src_dirs: vec![src_dir],
-                                target_parent_dir: parent_dir,
-                                folder_name: fname.clone(),
-                                query,
-                                year_hint: yr,
+                                src_dir: tgt.src_dir,
+                                src_dirs: tgt.src_dirs,
+                                src_files: tgt.src_files,
+                                target_parent_dir: tgt.target_parent_dir,
+                                folder_name: tgt.folder_name.clone(),
+                                query: tgt.query,
+                                year_hint: tgt.year_hint,
                                 media_type: "tv".to_string(),
-                                display_title: fname,
+                                display_title: tgt.folder_name,
                                 tmdb_id: 0,
                                 season_override: None,
+                                folder_season_overrides: BTreeMap::new(),
                                 items: Vec::new(),
                                 collisions: Vec::new(),
                                 status: format!("请求出错: {}", ex),
@@ -694,53 +861,56 @@ mod gui {
                         Ok(matches) if !matches.is_empty() => {
                             let best = &matches[0];
                             let display = best.display_name();
-                            let (items, cols) = build_multi_folder_items(
-                                &[src_dir.clone()],
-                                &parent_dir,
-                                &display,
-                                &best.media_type,
+                            let mut fp = FolderPlan {
+                                src_dir: tgt.src_dir,
+                                src_dirs: tgt.src_dirs,
+                                src_files: tgt.src_files,
+                                target_parent_dir: tgt.target_parent_dir,
+                                folder_name: tgt.folder_name,
+                                query: tgt.query,
+                                year_hint: tgt.year_hint,
+                                media_type: best.media_type.clone(),
+                                display_title: display,
+                                tmdb_id: best.tmdb_id,
+                                season_override: None,
+                                folder_season_overrides: BTreeMap::new(),
+                                items: Vec::new(),
+                                collisions: Vec::new(),
+                                status: String::new(),
+                                executed: false,
+                            };
+                            let (items, cols) = build_plan_items(
+                                &fp,
                                 archive_extras,
                                 ex_opt,
-                                None,
                                 best.media_type != "tv" || best.tmdb_id == 0,
                                 &custom_extra_dirs,
                             );
-                            let status = if !cols.is_empty() {
+                            fp.status = if !cols.is_empty() {
                                 format!("⚠ 命名冲突 ({})", cols.len())
                             } else if items.is_empty() {
                                 "⚠ 未识别到媒体文件".to_string()
                             } else {
                                 "就绪".to_string()
                             };
-                            plans.push(FolderPlan {
-                                src_dir: src_dir.clone(),
-                                src_dirs: vec![src_dir],
-                                target_parent_dir: parent_dir,
-                                folder_name: fname,
-                                query,
-                                year_hint: yr,
-                                media_type: best.media_type.clone(),
-                                display_title: display,
-                                tmdb_id: best.tmdb_id,
-                                season_override: None,
-                                items,
-                                collisions: cols,
-                                status,
-                                executed: false,
-                            });
+                            fp.items = items;
+                            fp.collisions = cols;
+                            plans.push(fp);
                         }
                         Ok(_) => {
                             plans.push(FolderPlan {
-                                src_dir: src_dir.clone(),
-                                src_dirs: vec![src_dir],
-                                target_parent_dir: parent_dir,
-                                folder_name: fname.clone(),
-                                query,
-                                year_hint: yr,
+                                src_dir: tgt.src_dir,
+                                src_dirs: tgt.src_dirs,
+                                src_files: tgt.src_files,
+                                target_parent_dir: tgt.target_parent_dir,
+                                folder_name: tgt.folder_name.clone(),
+                                query: tgt.query,
+                                year_hint: tgt.year_hint,
                                 media_type: "tv".to_string(),
-                                display_title: fname,
+                                display_title: tgt.folder_name,
                                 tmdb_id: 0,
                                 season_override: None,
+                                folder_season_overrides: BTreeMap::new(),
                                 items: Vec::new(),
                                 collisions: Vec::new(),
                                 status: "未匹配（双击手搜）".to_string(),
@@ -757,7 +927,7 @@ mod gui {
                     ctx.request_repaint();
                 }
 
-                // Auto-merge batch TV folders sharing the same TMDB ID
+                // Auto-merge batch/auto TV plans sharing the same TMDB ID
                 let mut merged_plans: Vec<FolderPlan> = Vec::new();
                 let mut tv_groups: HashMap<i64, Vec<FolderPlan>> = HashMap::new();
                 let mut tv_order: Vec<i64> = Vec::new();
@@ -779,32 +949,32 @@ mod gui {
                         continue;
                     }
                     let first = &grp[0];
-                    let grp_src_dirs: Vec<PathBuf> = grp.iter().map(|g| g.src_dir.clone()).collect();
+                    let mut grp_src_dirs: Vec<PathBuf> = Vec::new();
+                    let mut grp_src_files: Vec<PathBuf> = Vec::new();
+                    for g in &grp {
+                        if !g.src_files.is_empty() {
+                            grp_src_files.extend(g.src_files.iter().cloned());
+                        } else {
+                            for sd in &g.src_dirs {
+                                if !grp_src_dirs.contains(sd) {
+                                    grp_src_dirs.push(sd.clone());
+                                }
+                            }
+                        }
+                    }
+                    if grp_src_dirs.is_empty() {
+                        grp_src_dirs.push(first.src_dir.clone());
+                    }
                     let parent_dir = first.target_parent_dir.clone();
-                    let (items, cols) = build_multi_folder_items(
-                        &grp_src_dirs,
-                        &parent_dir,
-                        &first.display_title,
-                        "tv",
-                        archive_extras,
-                        ex_opt,
-                        None,
-                        false,
-                        &custom_extra_dirs,
-                    );
-                    let status = if !cols.is_empty() {
-                        format!("⚠ 命名冲突 ({})", cols.len())
-                    } else {
-                        "就绪 (已合并多季)".to_string()
-                    };
                     let joined_name = grp
                         .iter()
                         .map(|g| g.folder_name.as_str())
                         .collect::<Vec<_>>()
                         .join(" + ");
-                    merged_plans.push(FolderPlan {
+                    let mut merged = FolderPlan {
                         src_dir: grp_src_dirs[0].clone(),
                         src_dirs: grp_src_dirs,
+                        src_files: grp_src_files,
                         target_parent_dir: parent_dir,
                         folder_name: joined_name,
                         query: first.query.clone(),
@@ -813,46 +983,112 @@ mod gui {
                         display_title: first.display_title.clone(),
                         tmdb_id: tid,
                         season_override: None,
-                        items,
-                        collisions: cols,
-                        status,
+                        folder_season_overrides: BTreeMap::new(),
+                        items: Vec::new(),
+                        collisions: Vec::new(),
+                        status: String::new(),
                         executed: false,
-                    });
+                    };
+                    let (mut items, mut cols) =
+                        build_plan_items(&merged, archive_extras, ex_opt, false, &custom_extra_dirs);
+
+                    // Auto-resolve Season numbers if distinct-episode-count subfolders collide in Season 01 (e.g. Saki + Saki Zenkoku Hen)
+                    if !cols.is_empty() && merged.src_files.is_empty() && merged.src_dirs.len() >= 2 {
+                        if let Ok(s_names) = client.get_seasons_names(tid) {
+                            let mut s_counts = BTreeMap::new();
+                            for &ts in s_names.keys() {
+                                if ts > 0 {
+                                    if let Ok(ep_m) = client.get_season_episodes(tid, ts) {
+                                        s_counts.insert(ts, ep_m.len());
+                                    }
+                                }
+                            }
+                            if let Some(inferred) =
+                                infer_merged_folder_seasons(&merged.src_dirs, &s_counts, &custom_extra_dirs)
+                            {
+                                merged.folder_season_overrides = inferred;
+                                let (ni, nc) = build_plan_items(
+                                    &merged,
+                                    archive_extras,
+                                    ex_opt,
+                                    false,
+                                    &custom_extra_dirs,
+                                );
+                                items = ni;
+                                cols = nc;
+                            }
+                        }
+                    }
+
+                    merged.status = if !cols.is_empty() {
+                        format!("⚠ 命名冲突 ({})", cols.len())
+                    } else if items.is_empty() {
+                        "⚠ 未识别到媒体文件".to_string()
+                    } else {
+                        "就绪 (已合并多季)".to_string()
+                    };
+                    merged.items = items;
+                    merged.collisions = cols;
+                    merged_plans.push(merged);
                 }
 
-                if mode == "batch"
+                if ((mode == "batch" && total > 1) || (mode == "auto" && (total > 1 || auto_single_loose_candidate)))
                     && merged_plans.len() == 1
                     && merged_plans[0].tmdb_id != 0
-                    && merged_plans[0].src_dirs.len() == total
-                    && total > 1
+                    && merged_plans[0].src_dir != media_dir
                 {
+                    // Lift batch/auto single-work merged subfolders cleanly to media_dir.parent()
+                    if merged_plans[0].src_dirs.len() == total || auto_single_loose_candidate {
+                        let only = &mut merged_plans[0];
+                        let lifted_parent = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                        only.src_dir = media_dir.clone();
+                        only.src_dirs = vec![media_dir.clone()];
+                        only.src_files.clear();
+                        only.folder_season_overrides.clear();
+                        only.target_parent_dir = lifted_parent;
+                        only.folder_name = media_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let (lifted_items, lifted_cols) = build_plan_items(
+                            only,
+                            archive_extras,
+                            ex_opt,
+                            false,
+                            &custom_extra_dirs,
+                        );
+                        only.items = lifted_items;
+                        only.collisions = lifted_cols;
+                        only.status = if !only.collisions.is_empty() {
+                            format!("⚠ 命名冲突 ({})", only.collisions.len())
+                        } else if only.items.is_empty() {
+                            "⚠ 未识别到媒体文件".to_string()
+                        } else {
+                            "就绪 (已合并多季)".to_string()
+                        };
+                    }
+                } else if auto_single_loose_candidate && merged_plans.len() == 1 && merged_plans[0].tmdb_id != 0 {
+                    // Single loose-file TV/Movie folder (e.g. Gintama 732 flat files) -> lift into media_dir.parent()
                     let only = &mut merged_plans[0];
                     let lifted_parent = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-                    let (lifted_items, lifted_cols) = build_multi_folder_items(
-                        &[media_dir.clone()],
-                        &lifted_parent,
-                        &only.display_title,
-                        &only.media_type,
-                        archive_extras,
-                        ex_opt,
-                        None,
-                        false,
-                        &custom_extra_dirs,
-                    );
                     only.src_dir = media_dir.clone();
                     only.src_dirs = vec![media_dir.clone()];
+                    only.src_files.clear();
                     only.target_parent_dir = lifted_parent;
                     only.folder_name = media_dir
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
+                    let (lifted_items, lifted_cols) =
+                        build_plan_items(only, archive_extras, ex_opt, false, &custom_extra_dirs);
                     only.items = lifted_items;
                     only.collisions = lifted_cols;
                     only.status = if !only.collisions.is_empty() {
                         format!("⚠ 命名冲突 ({})", only.collisions.len())
                     } else {
-                        "就绪 (已合并多季)".to_string()
+                        "就绪".to_string()
                     };
                 }
 
@@ -864,6 +1100,7 @@ mod gui {
                             &mut mp.collisions,
                             mp.tmdb_id,
                             mp.season_override,
+                            !mp.folder_season_overrides.is_empty(),
                             append_ep_title,
                             append_season_name,
                         ) {
@@ -905,11 +1142,29 @@ mod gui {
                 } else {
                     None
                 };
+                let mut subfolders = Vec::new();
+                let mut folder_season_inputs = BTreeMap::new();
+                if p.src_files.is_empty() && p.src_dirs.len() > 1 {
+                    for sd in &p.src_dirs {
+                        let fk = path_key(sd);
+                        let name = sd
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let cur_v = p.folder_season_overrides.get(&fk).and_then(|o| *o).unwrap_or(1);
+                        folder_season_inputs.insert(fk.clone(), cur_v);
+                        subfolders.push((name, fk));
+                    }
+                }
                 self.manual_modal = Some(ManualModal {
                     idx,
                     query: p.query.clone(),
                     season_override: p.season_override,
                     season_input: p.season_override.unwrap_or(2),
+                    subfolders,
+                    folder_season_overrides: p.folder_season_overrides.clone(),
+                    folder_season_inputs,
                     current_match,
                     searching: false,
                     matches: Vec::new(),
@@ -961,6 +1216,7 @@ mod gui {
             query: String,
             choice: TMDBMatch,
             season_override: Option<i32>,
+            folder_season_overrides: BTreeMap<String, Option<i32>>,
             ctx: egui::Context,
         ) {
             let mut plan = match self.plans.get(idx) {
@@ -983,6 +1239,11 @@ mod gui {
             } else {
                 season_override
             };
+            let eff_folder_seasons = if choice.media_type == "movie" {
+                BTreeMap::new()
+            } else {
+                folder_season_overrides
+            };
 
             let archive_extras = self.cfg.archive_extras;
             let append_ep_title = self.cfg.append_ep_title;
@@ -997,14 +1258,17 @@ mod gui {
                 } else {
                     Some(extras_dir.as_path())
                 };
-                let (mut items, mut cols) = build_multi_folder_items(
-                    &plan.src_dirs,
-                    &plan.target_parent_dir,
-                    &choice.display_name(),
-                    &choice.media_type,
+                plan.query = query;
+                plan.media_type = choice.media_type.clone();
+                plan.display_title = choice.display_name();
+                plan.tmdb_id = choice.tmdb_id;
+                plan.season_override = eff_season;
+                plan.folder_season_overrides = eff_folder_seasons;
+
+                let (mut items, mut cols) = build_plan_items(
+                    &plan,
                     archive_extras,
                     ex_opt,
-                    eff_season,
                     choice.media_type != "tv" || choice.tmdb_id == 0,
                     &custom_extra_dirs,
                 );
@@ -1016,23 +1280,21 @@ mod gui {
                         &mut cols,
                         choice.tmdb_id,
                         eff_season,
+                        !plan.folder_season_overrides.is_empty(),
                         append_ep_title,
                         append_season_name,
                     ) {
                         warns.push(msg);
                     }
                 }
-                plan.query = query;
-                plan.media_type = choice.media_type.clone();
-                plan.display_title = choice.display_name();
-                plan.tmdb_id = choice.tmdb_id;
-                plan.season_override = eff_season;
                 plan.items = items;
                 plan.collisions = cols;
                 plan.status = if !plan.collisions.is_empty() {
                     format!("⚠ 命名冲突 ({})", plan.collisions.len())
                 } else if plan.items.is_empty() {
                     "⚠ 未识别到媒体文件".to_string()
+                } else if !plan.folder_season_overrides.is_empty() {
+                    "就绪 (已按子目录指定季)".to_string()
                 } else if let Some(fs) = eff_season {
                     format!("就绪 (指定 S{:02})", fs)
                 } else {
@@ -1354,6 +1616,9 @@ mod gui {
                             // Row 4: Segmented Mode/Type + Naming Pills
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("模式").color(pal.text_secondary).size(12.5));
+                                if segment_btn(ui, self.cfg.scan_mode == "auto", "智能自动", pal) {
+                                    self.cfg.scan_mode = "auto".to_string();
+                                }
                                 if segment_btn(ui, self.cfg.scan_mode == "batch", "批量目录", pal) {
                                     self.cfg.scan_mode = "batch".to_string();
                                 }
@@ -1691,14 +1956,14 @@ mod gui {
 
             // Manual TMDB Search Modal
             let mut trigger_search = false;
-            let mut chosen: Option<(usize, String, TMDBMatch, Option<i32>)> = None;
+            let mut chosen: Option<(usize, String, TMDBMatch, Option<i32>, BTreeMap<String, Option<i32>>)> = None;
             let mut close_modal = false;
 
             if let Some(modal) = &mut self.manual_modal {
                 egui::Window::new("手动修正匹配 / 指定 Season")
                     .collapsible(false)
                     .resizable(true)
-                    .default_width(620.0)
+                    .default_width(660.0)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         // Season override controls (for series folded under another season on TMDB)
@@ -1732,13 +1997,48 @@ mod gui {
                                         modal.season_override = Some(modal.season_input);
                                     }
                                 });
+                                if modal.subfolders.len() > 1 {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("合并条目包含多个子目录（可分别指定 Season）：")
+                                            .size(12.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                                        for (d_name, fk) in &modal.subfolders {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(d_name).size(12.0).color(pal.text_primary));
+                                                let cur_ov = modal.folder_season_overrides.get(fk).and_then(|o| *o);
+                                                if segment_btn(ui, cur_ov.is_none(), "自动", pal) {
+                                                    modal.folder_season_overrides.remove(fk);
+                                                }
+                                                for s in 0..=4 {
+                                                    if segment_btn(ui, cur_ov == Some(s), &format!("S{:02}", s), pal) {
+                                                        modal.folder_season_overrides.insert(fk.clone(), Some(s));
+                                                        modal.folder_season_inputs.insert(fk.clone(), s);
+                                                    }
+                                                }
+                                                let val = modal.folder_season_inputs.entry(fk.clone()).or_insert(1);
+                                                let fdv = ui.add(egui::DragValue::new(val).range(0..=99).prefix("S"));
+                                                if fdv.changed() {
+                                                    *val = (*val).clamp(0, 99);
+                                                    modal.folder_season_overrides.insert(fk.clone(), Some(*val));
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
                                 if let Some(cur) = &modal.current_match {
                                     if cur.media_type == "tv" {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            let lbl = match modal.season_override {
-                                                Some(s) => format!("直接应用 Season {:02} 到当前条目（{}）", s, cur.title),
-                                                None => format!("恢复自动识别季号并刷新（{}）", cur.title),
+                                            let lbl = if !modal.folder_season_overrides.is_empty() {
+                                                format!("按各子目录 Season 重新生成预览（{}）", cur.title)
+                                            } else {
+                                                match modal.season_override {
+                                                    Some(s) => format!("直接应用 Season {:02} 到当前条目（{}）", s, cur.title),
+                                                    None => format!("恢复自动识别季号并刷新（{}）", cur.title),
+                                                }
                                             };
                                             if primary_btn(ui, true, &lbl, pal.success) {
                                                 chosen = Some((
@@ -1746,6 +2046,7 @@ mod gui {
                                                     modal.query.clone(),
                                                     cur.clone(),
                                                     modal.season_override,
+                                                    modal.folder_season_overrides.clone(),
                                                 ));
                                             }
                                         });
@@ -1758,7 +2059,7 @@ mod gui {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut modal.query)
                                     .hint_text("输入中文名、英文名或原名...")
-                                    .desired_width(470.0),
+                                    .desired_width(510.0),
                             );
                             if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                 || primary_btn(ui, !modal.searching, "搜索", pal.accent)
@@ -1802,6 +2103,7 @@ mod gui {
                                                             modal.query.clone(),
                                                             m.clone(),
                                                             modal.season_override,
+                                                            modal.folder_season_overrides.clone(),
                                                         ));
                                                     }
                                                     ui.label(
@@ -1833,8 +2135,8 @@ mod gui {
             if trigger_search {
                 self.start_manual_search(ctx.clone());
             }
-            if let Some((idx, q, c, s_ov)) = chosen {
-                self.apply_manual_choice(idx, q, c, s_ov, ctx.clone());
+            if let Some((idx, q, c, s_ov, f_ov)) = chosen {
+                self.apply_manual_choice(idx, q, c, s_ov, f_ov, ctx.clone());
             }
             if close_modal {
                 self.manual_modal = None;

@@ -58,6 +58,7 @@ pub struct RenameItem {
 pub struct FolderPlan {
     pub src_dir: PathBuf,
     pub src_dirs: Vec<PathBuf>,
+    pub src_files: Vec<PathBuf>,
     pub target_parent_dir: PathBuf,
     pub folder_name: String,
     pub query: String,
@@ -66,6 +67,7 @@ pub struct FolderPlan {
     pub display_title: String,
     pub tmdb_id: i64,
     pub season_override: Option<i32>,
+    pub folder_season_overrides: BTreeMap<String, Option<i32>>,
     pub items: Vec<RenameItem>,
     pub collisions: Vec<String>,
     pub status: String,
@@ -213,10 +215,12 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
     static RE_TRAIL_GROUP: OnceLock<Regex> = OnceLock::new();
 
     let orig = folder_name.trim();
+    let orig_lower = orig.to_lowercase();
     let re_movie = RE_MOVIE_WORD.get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])movie(?:[^A-Za-z]|$)").unwrap());
     let guessed = if orig.contains("剧场版")
         || orig.contains("电影版")
         || orig.contains("The Movie")
+        || orig_lower.contains("gekijouban")
         || re_movie.is_match(orig)
     {
         "movie".to_string()
@@ -293,6 +297,40 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
     )
 }
 
+/// Extract a normalized work query from an individual loose filename by stripping episode/part/subtitle markers.
+pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, String) {
+    static RE_STRIP_DASH_EP: OnceLock<Regex> = OnceLock::new();
+    static RE_STRIP_EP_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_STRIP_BR_EP: OnceLock<Regex> = OnceLock::new();
+    static RE_STRIP_PART: OnceLock<Regex> = OnceLock::new();
+
+    let (mut stem, _) = split_media_ext(fname);
+    let re_dash = RE_STRIP_DASH_EP.get_or_init(|| {
+        Regex::new(r"(?i)\s-\s\d{1,4}(?:\.\d)?(?:-E?\d{1,4})?(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
+    });
+    let re_ep = RE_STRIP_EP_TAG.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}(?:\.\d)?(?:-E?\d{1,4})?|EP?\.?\s*\d{1,4}(?:\.\d)?|第\d{1,4}(?:\.\d)?[话話集])(?:v\d+)?(?:[\s._\-\[\(].*)?$").unwrap()
+    });
+    let re_br = RE_STRIP_BR_EP.get_or_init(|| {
+        Regex::new(r"(?i)\[(?:\d{1,4}(?:\.\d)?(?:v\d+)?|OVA|SP\d*|OAD)\]").unwrap()
+    });
+    let re_part = RE_STRIP_PART.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._-])(?:cd|disc|disk|part|pt)[\s._-]*\d{1,2}(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+
+    stem = re_dash.replace(&stem, "").to_string();
+    stem = re_ep.replace(&stem, "").to_string();
+    stem = re_br.replace_all(&stem, " ").to_string();
+    stem = re_part.replace_all(&stem, " ").to_string();
+    clean_query_name(&stem)
+}
+
+pub fn is_media_filename(fname: &str) -> bool {
+    let (_, ext_only) = split_ext_pair(fname);
+    let el = ext_only.to_lowercase();
+    VIDEO_EXT.contains(&el.as_str()) || SUB_EXT.contains(&el.as_str())
+}
+
 fn is_sub_lang_segment(seg: &str) -> bool {
     if seg.is_empty() || seg.len() > 24 {
         return false;
@@ -334,7 +372,7 @@ pub fn split_media_ext(fname: &str) -> (String, String) {
     (base.to_string(), el)
 }
 
-fn detect_season_in_text(text: &str) -> Option<i32> {
+pub fn detect_season_in_text(text: &str) -> Option<i32> {
     static RE_SEASON: OnceLock<Regex> = OnceLock::new();
     static RE_SHORT_S: OnceLock<Regex> = OnceLock::new();
     static RE_ORD_S: OnceLock<Regex> = OnceLock::new();
@@ -359,7 +397,7 @@ fn detect_season_in_text(text: &str) -> Option<i32> {
     None
 }
 
-fn is_special_folder_name(text: &str) -> bool {
+pub fn is_special_folder_name(text: &str) -> bool {
     static RE_SP: OnceLock<Regex> = OnceLock::new();
     let re_sp = RE_SP.get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])(?:ova|oad|sp|sps|special|specials)(?:[^A-Za-z]|$)").unwrap());
     re_sp.is_match(text) || text.contains("特别篇") || text.contains("番外")
@@ -569,6 +607,7 @@ fn extract_movie_part(stem: &str) -> String {
     String::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_multi_folder_items(
     src_dirs: &[PathBuf],
     target_parent_dir: &Path,
@@ -580,108 +619,190 @@ pub fn build_multi_folder_items(
     apply_continuous_offset: bool,
     custom_extra_dirs: &[String],
 ) -> (Vec<RenameItem>, Vec<String>) {
+    build_items_core(
+        src_dirs,
+        &[],
+        target_parent_dir,
+        target_folder_name,
+        media_type,
+        archive_extras,
+        extras_root_dir,
+        season_override,
+        &BTreeMap::new(),
+        apply_continuous_offset,
+        custom_extra_dirs,
+    )
+}
+
+pub fn build_plan_items(
+    plan: &FolderPlan,
+    archive_extras: bool,
+    extras_root_dir: Option<&Path>,
+    apply_continuous_offset: bool,
+    custom_extra_dirs: &[String],
+) -> (Vec<RenameItem>, Vec<String>) {
+    let target_name = if plan.tmdb_id != 0 {
+        plan.display_title.as_str()
+    } else {
+        plan.folder_name.as_str()
+    };
+    build_items_core(
+        &plan.src_dirs,
+        &plan.src_files,
+        &plan.target_parent_dir,
+        target_name,
+        &plan.media_type,
+        archive_extras,
+        extras_root_dir,
+        plan.season_override,
+        &plan.folder_season_overrides,
+        apply_continuous_offset,
+        custom_extra_dirs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_items_core(
+    src_dirs: &[PathBuf],
+    src_files: &[PathBuf],
+    target_parent_dir: &Path,
+    target_folder_name: &str,
+    media_type: &str,
+    archive_extras: bool,
+    extras_root_dir: Option<&Path>,
+    season_override: Option<i32>,
+    folder_season_overrides: &BTreeMap<String, Option<i32>>,
+    apply_continuous_offset: bool,
+    custom_extra_dirs: &[String],
+) -> (Vec<RenameItem>, Vec<String>) {
     static RE_YEAR_SUFFIX: OnceLock<Regex> = OnceLock::new();
     let safe_folder = sanitize_filename(target_folder_name, 160);
     let re_yr = RE_YEAR_SUFFIX.get_or_init(|| Regex::new(r"\s*\(\d{4}\)$").unwrap());
     let base_title = re_yr.replace(&safe_folder, "").trim().to_string();
     let multi_src = src_dirs.len() > 1;
 
+    let mut entries: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+    if !src_files.is_empty() {
+        let mut sorted = src_files.to_vec();
+        sorted.sort();
+        for src_path in sorted {
+            let fname = match src_path.file_name().and_then(|s| s.to_str()) {
+                Some(n) if !n.starts_with('.') => n,
+                _ => continue,
+            };
+            let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
+            let p_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            entries.push((path_key(parent), p_name, src_path.clone(), PathBuf::from(fname)));
+        }
+    } else {
+        for src_dir in src_dirs {
+            let src_dir_key = path_key(src_dir);
+            let src_folder_name = src_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let mut files: Vec<PathBuf> = WalkDir::new(src_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect();
+            files.sort();
+            for src_path in files {
+                let rel = match src_path.strip_prefix(src_dir) {
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => continue,
+                };
+                entries.push((src_dir_key.clone(), src_folder_name.clone(), src_path, rel));
+            }
+        }
+    }
+
     let mut items: Vec<RenameItem> = Vec::new();
     let mut raw_tv: Vec<(PathBuf, i32, String, Option<i32>, String, String)> = Vec::new();
 
-    for src_dir in src_dirs {
-        let src_folder_name = src_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-
-        let mut files: Vec<PathBuf> = WalkDir::new(src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
+    for (src_dir_key, src_folder_name, src_path, rel) in entries {
+        let fname = match src_path.file_name().and_then(|s| s.to_str()) {
+            Some(n) if !n.starts_with('.') => n.to_string(),
+            _ => continue,
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
             .collect();
-        files.sort();
 
-        for src_path in files {
-            let fname = match src_path.file_name().and_then(|s| s.to_str()) {
-                Some(n) if !n.starts_with('.') => n.to_string(),
-                _ => continue,
-            };
-            let rel = match src_path.strip_prefix(src_dir) {
-                Ok(r) => r.to_path_buf(),
-                Err(_) => continue,
-            };
-            let parts: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect();
+        let (_, ext_only) = split_ext_pair(&fname);
+        let ext_l = ext_only.to_lowercase();
+        let (stem, full_ext) = split_media_ext(&fname);
 
-            let (_, ext_only) = split_ext_pair(&fname);
-            let ext_l = ext_only.to_lowercase();
-            let (stem, full_ext) = split_media_ext(&fname);
+        let extra_rel = if multi_src {
+            PathBuf::from(&src_folder_name).join(&rel)
+        } else {
+            rel.clone()
+        };
 
-            let extra_rel = if multi_src {
-                PathBuf::from(&src_folder_name).join(&rel)
-            } else {
-                rel.clone()
-            };
-
-            let is_media = VIDEO_EXT.contains(&ext_l.as_str()) || SUB_EXT.contains(&ext_l.as_str());
-            if is_extra_rel_with_custom(&parts, custom_extra_dirs) || !is_media {
-                if archive_extras {
-                    if let Some(ex_root) = extras_root_dir {
-                        if !ex_root.as_os_str().is_empty() {
-                            items.push(RenameItem {
-                                src: src_path,
-                                dst: ex_root.join(&safe_folder).join(&extra_rel),
-                                kind: ItemKind::Extra,
-                            });
-                        }
+        let is_media = VIDEO_EXT.contains(&ext_l.as_str()) || SUB_EXT.contains(&ext_l.as_str());
+        if is_extra_rel_with_custom(&parts, custom_extra_dirs) || !is_media {
+            if archive_extras {
+                if let Some(ex_root) = extras_root_dir {
+                    if !ex_root.as_os_str().is_empty() {
+                        items.push(RenameItem {
+                            src: src_path,
+                            dst: ex_root.join(&safe_folder).join(&extra_rel),
+                            kind: ItemKind::Extra,
+                        });
                     }
                 }
-                continue;
             }
+            continue;
+        }
 
-            if media_type == "movie" {
-                let part_suffix = extract_movie_part(&stem);
-                let dst_name = format!("{}{}{}", safe_folder, part_suffix, full_ext);
-                items.push(RenameItem {
-                    src: src_path,
-                    dst: target_parent_dir.join(&safe_folder).join(dst_name),
-                    kind: ItemKind::Main,
-                });
-            } else {
-                let (ep, ep_end) = match extract_episode_range(&fname) {
-                    (Some(e), e2) => (e, e2),
-                    (None, _) => {
-                        if archive_extras {
-                            if let Some(ex_root) = extras_root_dir {
-                                if !ex_root.as_os_str().is_empty() {
-                                    items.push(RenameItem {
-                                        src: src_path,
-                                        dst: ex_root.join(&safe_folder).join(&extra_rel),
-                                        kind: ItemKind::Extra,
-                                    });
-                                }
+        if media_type == "movie" {
+            let part_suffix = extract_movie_part(&stem);
+            let dst_name = format!("{}{}{}", safe_folder, part_suffix, full_ext);
+            items.push(RenameItem {
+                src: src_path,
+                dst: target_parent_dir.join(&safe_folder).join(dst_name),
+                kind: ItemKind::Main,
+            });
+        } else {
+            let (ep, ep_end) = match extract_episode_range(&fname) {
+                (Some(e), e2) => (e, e2),
+                (None, _) => {
+                    if archive_extras {
+                        if let Some(ex_root) = extras_root_dir {
+                            if !ex_root.as_os_str().is_empty() {
+                                items.push(RenameItem {
+                                    src: src_path,
+                                    dst: ex_root.join(&safe_folder).join(&extra_rel),
+                                    kind: ItemKind::Extra,
+                                });
                             }
                         }
-                        continue;
                     }
-                };
-                let s = if let Some(forced_s) = season_override {
-                    forced_s
-                } else {
-                    let mut detected = detect_season(&parts, &fname, &src_folder_name);
-                    if ep.contains('.') && !has_explicit_sxe_season(&fname) {
-                        detected = 0;
-                    }
-                    detected
-                };
-                let part_tag = extract_part_tag(&fname);
-                raw_tv.push((src_path, s, ep, ep_end, part_tag, full_ext));
-            }
+                    continue;
+                }
+            };
+            let eff_override = folder_season_overrides
+                .get(&src_dir_key)
+                .and_then(|o| *o)
+                .or(season_override);
+            let s = if let Some(forced_s) = eff_override {
+                forced_s
+            } else {
+                let mut detected = detect_season(&parts, &fname, &src_folder_name);
+                if ep.contains('.') && !has_explicit_sxe_season(&fname) {
+                    detected = 0;
+                }
+                detected
+            };
+            let part_tag = extract_part_tag(&fname);
+            raw_tv.push((src_path, s, ep, ep_end, part_tag, full_ext));
         }
     }
 
@@ -747,6 +868,78 @@ pub fn build_multi_folder_items(
 
     let cols = find_item_collisions(&items);
     (items, cols)
+}
+
+/// When multiple subfolders without explicit `Season X` names merge onto one TMDB TV show
+/// (e.g. `Saki` [25 eps] + `Saki Zenkoku Hen` [13 eps] -> TMDB S01 [25] & S02 [13]),
+/// infer per-folder season numbers if video episode counts uniquely map 1-to-1 to TMDB seasons.
+pub fn infer_merged_folder_seasons(
+    src_dirs: &[PathBuf],
+    tmdb_season_counts: &BTreeMap<i32, usize>,
+    custom_extra_dirs: &[String],
+) -> Option<BTreeMap<String, Option<i32>>> {
+    if src_dirs.len() < 2 || tmdb_season_counts.is_empty() {
+        return None;
+    }
+    let mut folder_counts: Vec<(String, usize)> = Vec::with_capacity(src_dirs.len());
+    let mut distinct_counts: HashSet<usize> = HashSet::new();
+
+    for sd in src_dirs {
+        let name = sd.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if detect_season_in_text(name).is_some() || is_special_folder_name(name) {
+            return None;
+        }
+        let mut vid_eps = HashSet::new();
+        for entry in WalkDir::new(sd).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let fname = match p.file_name().and_then(|s| s.to_str()) {
+                Some(n) if !n.starts_with('.') => n,
+                _ => continue,
+            };
+            let (_, ext_only) = split_ext_pair(fname);
+            if !VIDEO_EXT.contains(&ext_only.to_lowercase().as_str()) {
+                continue;
+            }
+            let rel = match p.strip_prefix(sd) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let parts: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            if is_extra_rel_with_custom(&parts, custom_extra_dirs) {
+                continue;
+            }
+            if let Some(ep) = extract_episode(fname) {
+                if !ep.contains('.') {
+                    vid_eps.insert(format!("{}{}", ep, extract_part_tag(fname)));
+                }
+            }
+        }
+        let cnt = vid_eps.len();
+        if cnt == 0 || !distinct_counts.insert(cnt) {
+            return None;
+        }
+        folder_counts.push((path_key(sd), cnt));
+    }
+
+    let mut out = BTreeMap::new();
+    let mut used_seasons = HashSet::new();
+    for (fk, cnt) in folder_counts {
+        let matches: Vec<i32> = tmdb_season_counts
+            .iter()
+            .filter_map(|(&s, &c)| if s > 0 && c == cnt { Some(s) } else { None })
+            .collect();
+        if matches.len() != 1 || !used_seasons.insert(matches[0]) {
+            return None;
+        }
+        out.insert(fk, Some(matches[0]));
+    }
+    Some(out)
 }
 
 /// Align multi-season episode numbers and drifted seasons using TMDB metadata:
@@ -822,11 +1015,12 @@ where
         return (out, cols, None);
     }
 
-    let tmdb_seasons: Vec<i32> = match seasons_fetcher(tmdb_id) {
+    let (tmdb_seasons, has_tmdb_s0): (Vec<i32>, bool) = match seasons_fetcher(tmdb_id) {
         Ok(map) => {
+            let has_s0 = map.contains_key(&0);
             let mut ks: Vec<i32> = map.keys().copied().filter(|&k| k > 0).collect();
             ks.sort_unstable();
-            ks
+            (ks, has_s0)
         }
         Err(_) => {
             let out: Vec<RenameItem> = parsed.into_iter().map(|(it, _)| it).collect();
@@ -873,8 +1067,8 @@ where
         .iter()
         .any(|(&ts, m)| ts > 1 && m.keys().copied().min().unwrap_or(1) > 1);
 
-    let mut offsets: HashMap<i32, i32> = HashMap::new();
-    let mut relocations: HashMap<(i32, i32), i32> = HashMap::new();
+    // Unified map: (old_season, old_ep) -> (new_season, new_ep)
+    let mut target_map: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
 
     if !tmdb_is_continuous {
         let mut prev_local_max = 0;
@@ -886,7 +1080,7 @@ where
                 .get(s)
                 .and_then(|m| m.keys().copied().max())
                 .unwrap_or(0);
-            if *s > 1 {
+            if *s > 1 && tmdb_ep_maps.contains_key(s) {
                 let candidate_off = if prev_tmdb_max > 0 && mn > prev_tmdb_max {
                     Some(prev_tmdb_max)
                 } else if prev_local_max > 0 && mn == prev_local_max + 1 {
@@ -896,12 +1090,46 @@ where
                 };
                 if let (Some(off), Some(m)) = (candidate_off, tmdb_ep_maps.get(s)) {
                     if m.contains_key(&(mn - off)) && !m.contains_key(&mn) {
-                        offsets.insert(*s, off);
+                        for &ep_int in eps {
+                            target_map.insert((*s, ep_int), (*s, (ep_int - off).max(1)));
+                        }
                     }
                 }
             }
             prev_local_max = mx;
             prev_tmdb_max = if tmdb_max > 0 { prev_tmdb_max + tmdb_max } else { 0 };
+        }
+
+        // Split-cour seasons folded into an earlier TMDB season (e.g. Komi-san S1+S2 -> TMDB S01 1..24)
+        for (&s_num, eps) in &season_eps {
+            if s_num > 1 && !tmdb_seasons.contains(&s_num) {
+                if let Some(&target_s) = tmdb_seasons.iter().filter(|&&ts| ts >= 1 && ts < s_num).max() {
+                    if let Some(m) = tmdb_ep_maps.get(&target_s) {
+                        let existing_target_eps: HashSet<i32> = season_eps
+                            .get(&target_s)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect();
+                        let direct_fit = !eps.is_empty()
+                            && eps
+                                .iter()
+                                .all(|e| m.contains_key(e) && !existing_target_eps.contains(e));
+                        if direct_fit {
+                            for &ep_int in eps {
+                                target_map.insert((s_num, ep_int), (target_s, ep_int));
+                            }
+                        } else if s_num == 2 && target_s == 1 {
+                            let shift = existing_target_eps.iter().copied().max().unwrap_or(0);
+                            if shift > 0 && !eps.is_empty() && eps.iter().all(|e| m.contains_key(&(e + shift))) {
+                                for &ep_int in eps {
+                                    target_map.insert((s_num, ep_int), (1, ep_int + shift));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Flat absolute pack (all in Season 01 with max_ep > TMDB S01 max) -> split across TMDB S01..SN
@@ -941,28 +1169,49 @@ where
                     }
                 }
                 if valid_chain && cum_off >= local_max {
-                    for &ep_int in season_eps.get(&1).into_iter().flatten() {
-                        if let Some(&(ts, _, _, c_off)) = cum_ranges
-                            .iter()
-                            .find(|&&(_, rs, re, _)| (rs..=re).contains(&ep_int))
-                        {
-                            if ts != 1 || c_off != 0 {
-                                relocations.insert((1, ep_int), ts);
-                                offsets.insert(ts, c_off);
-                            }
-                        }
-                    }
-                    // Also handle decimal recaps in flat pack if any
                     for (_, hit) in &parsed {
                         if let Some(p) = hit {
-                            if p.s_num == 1 && !p.dec.is_empty() {
+                            if p.s_num == 1 {
                                 if let Some(&(ts, _, _, c_off)) = cum_ranges
                                     .iter()
                                     .find(|&&(_, rs, re, _)| (rs..=re).contains(&p.ep_int))
                                 {
                                     if ts != 1 || c_off != 0 {
-                                        relocations.insert((1, p.ep_int), ts);
-                                        offsets.insert(ts, c_off);
+                                        target_map.insert((1, p.ep_int), (ts, (p.ep_int - c_off).max(1)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // TV/OVA overflow beyond the last TMDB season living in TMDB Season 00 (e.g. Saki Achiga Hen 13..16 -> S00E01..E04)
+        if has_tmdb_s0 {
+            let local_s0_eps: HashSet<i32> = parsed
+                .iter()
+                .filter_map(|(_, h)| h.as_ref().and_then(|p| if p.s_num == 0 { Some(p.ep_int) } else { None }))
+                .collect();
+            for (&s_num, eps) in &season_eps {
+                if s_num >= 1 && !tmdb_seasons.contains(&(s_num + 1)) {
+                    if let Some(m) = tmdb_ep_maps.get(&s_num) {
+                        let tmdb_max = m.keys().copied().max().unwrap_or(0);
+                        let overflow: Vec<i32> = eps.iter().copied().filter(|&e| e > tmdb_max).collect();
+                        if tmdb_max > 0 && !overflow.is_empty() {
+                            if let Ok(s0_map) = season_fetcher(tmdb_id, 0) {
+                                let mentions_next = s0_map
+                                    .get(&1)
+                                    .map(|t| t.contains(&(tmdb_max + 1).to_string()))
+                                    .unwrap_or(false);
+                                let all_fit = mentions_next
+                                    && overflow.iter().all(|&e| {
+                                        let rel = e - tmdb_max;
+                                        s0_map.contains_key(&rel) && !local_s0_eps.contains(&rel)
+                                    });
+                                if all_fit {
+                                    for e in overflow {
+                                        target_map.insert((s_num, e), (0, e - tmdb_max));
                                     }
                                 }
                             }
@@ -985,9 +1234,9 @@ where
         });
         if has_missing {
             for &ts in &tmdb_seasons {
-                if !tmdb_ep_maps.contains_key(&ts) {
+                if let std::collections::hash_map::Entry::Vacant(e) = tmdb_ep_maps.entry(ts) {
                     if let Ok(m) = season_fetcher(tmdb_id, ts) {
-                        tmdb_ep_maps.insert(ts, m);
+                        e.insert(m);
                     }
                 }
             }
@@ -1009,7 +1258,7 @@ where
                         if !ok_in_cur {
                             if let Some(cands) = ep_to_seasons.get(&p.ep_int) {
                                 if cands.len() == 1 {
-                                    relocations.insert((p.s_num, p.ep_int), cands[0]);
+                                    target_map.insert((p.s_num, p.ep_int), (cands[0], p.ep_int));
                                 }
                             }
                         }
@@ -1022,10 +1271,12 @@ where
     let mut out = Vec::with_capacity(parsed.len());
     for (it, hit) in parsed {
         if let Some(p) = hit {
-            let new_s = relocations.get(&(p.s_num, p.ep_int)).copied().unwrap_or(p.s_num);
-            let off = offsets.get(&new_s).copied().unwrap_or(0);
-            let new_ep = (p.ep_int - off).max(1);
-            let new_ep_end = p.ep_end.map(|e2| (e2 - off).max(1));
+            let (new_s, new_ep) = target_map
+                .get(&(p.s_num, p.ep_int))
+                .copied()
+                .unwrap_or((p.s_num, p.ep_int));
+            let delta = new_ep - p.ep_int;
+            let new_ep_end = p.ep_end.map(|e2| (e2 + delta).max(1));
 
             if new_s != p.s_num || new_ep != p.ep_int {
                 let bn = it.dst.file_name().unwrap().to_string_lossy();
@@ -1814,5 +2065,122 @@ mod tests {
             "{:?}",
             rec.iter().map(|x| &x.dst).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_komi_split_cours_merge_into_tmdb_s01() {
+        let items = vec![
+            RenameItem {
+                src: PathBuf::from("01.mkv"),
+                dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 01/古见同学有交流障碍症 S01E01.mkv"),
+                kind: ItemKind::Main,
+            },
+            RenameItem {
+                src: PathBuf::from("12.mkv"),
+                dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 01/古见同学有交流障碍症 S01E12.mkv"),
+                kind: ItemKind::Main,
+            },
+            RenameItem {
+                src: PathBuf::from("13.mkv"),
+                dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 02/古见同学有交流障碍症 S02E13.mkv"),
+                kind: ItemKind::Main,
+            },
+            RenameItem {
+                src: PathBuf::from("24.mkv"),
+                dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 02/古见同学有交流障碍症 S02E24.mkv"),
+                kind: ItemKind::Main,
+            },
+        ];
+        let (rec, cols, warn) = reconcile_tv_episodes(
+            items,
+            |_| Ok(HashMap::from([(1, "古见同学有交流障碍症".into())])),
+            |_, s| {
+                if s == 1 {
+                    Ok((1..=24).map(|i| (i, format!("交流{:02}", i))).collect())
+                } else {
+                    Ok(HashMap::new())
+                }
+            },
+            123876,
+        );
+        assert!(cols.is_empty() && warn.is_none());
+        let paths: Vec<String> = rec.iter().map(|x| x.dst.to_string_lossy().replace('\\', "/")).collect();
+        assert!(paths.iter().any(|p| p.ends_with("Season 01/古见同学有交流障碍症 S01E13.mkv")), "{:?}", paths);
+        assert!(paths.iter().any(|p| p.ends_with("Season 01/古见同学有交流障碍症 S01E24.mkv")), "{:?}", paths);
+    }
+
+    #[test]
+    fn test_saki_achiga_overflow_and_bijective_merge() {
+        let items = vec![
+            RenameItem {
+                src: PathBuf::from("01.mkv"),
+                dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E01.mkv"),
+                kind: ItemKind::Main,
+            },
+            RenameItem {
+                src: PathBuf::from("13.mkv"),
+                dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E13.mkv"),
+                kind: ItemKind::Main,
+            },
+            RenameItem {
+                src: PathBuf::from("16.mkv"),
+                dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E16.mkv"),
+                kind: ItemKind::Main,
+            },
+        ];
+        let (rec, cols, _) = reconcile_tv_episodes(
+            items,
+            |_| Ok(HashMap::from([(0, "特别篇".into()), (1, "阿知贺篇".into())])),
+            |_, s| {
+                if s == 1 {
+                    Ok((1..=12).map(|i| (i, format!("第{}局", i))).collect())
+                } else {
+                    Ok(HashMap::from([
+                        (1, "第13局 混战".into()),
+                        (2, "第14局 憧憬".into()),
+                        (3, "第15局 激化".into()),
+                        (4, "第16局 轨迹".into()),
+                    ]))
+                }
+            },
+            69038,
+        );
+        assert!(cols.is_empty());
+        let paths: Vec<String> = rec.iter().map(|x| x.dst.to_string_lossy().replace('\\', "/")).collect();
+        assert!(paths.iter().any(|p| p.ends_with("Season 00/阿知贺篇 S00E01.mkv")), "{:?}", paths);
+        assert!(paths.iter().any(|p| p.ends_with("Season 00/阿知贺篇 S00E04.mkv")), "{:?}", paths);
+
+        // Bijective episode count inference for merged Saki + Saki Zenkoku Hen
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("tmdb_renamer_saki_{}", stamp));
+        let d1 = root.join("Saki");
+        let d2 = root.join("Saki Zenkoku Hen");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        for i in 1..=25 {
+            fs::write(d1.join(format!("Saki [{:02}].mkv", i)), b"").unwrap();
+        }
+        for i in 1..=13 {
+            fs::write(d2.join(format!("Zenkoku [{:02}].mkv", i)), b"").unwrap();
+        }
+        let counts = BTreeMap::from([(1, 25usize), (2, 13usize)]);
+        let inferred = infer_merged_folder_seasons(&[d1.clone(), d2.clone()], &counts, &[]).unwrap();
+        assert_eq!(inferred.get(&path_key(&d1)), Some(&Some(1)));
+        assert_eq!(inferred.get(&path_key(&d2)), Some(&Some(2)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clean_file_group_query_groups_multi_works() {
+        let (q1, _, _) = clean_file_group_query("[Anime Time] Gintama Special - The Semi-Final - 01.mkv");
+        let (q2, _, _) = clean_file_group_query("[Anime Time] Gintama Special - The Semi-Final - 02.chs.ass");
+        let (qm, _, gm) = clean_file_group_query("[Anime Time] Gekijouban Gintama - Shinyaku Benizakura Hen.mkv");
+        assert_eq!(q1, "Gintama Special - The Semi-Final");
+        assert_eq!(q1, q2);
+        assert_eq!(qm, "Gekijouban Gintama - Shinyaku Benizakura Hen");
+        assert_eq!(gm, "movie");
     }
 }

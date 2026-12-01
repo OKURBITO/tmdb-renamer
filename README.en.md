@@ -33,8 +33,8 @@ Ships as a single lightweight executable with zero runtime dependencies, dark/li
 - **Extras & Bonus Archiving**
   - Automatically isolates bonus directories (`CDs`, `Scans`, `Fonts`, `NCOP&NCED`, `PV`, `menu`, `SPs`, `特典映像`, etc., plus user-defined `custom_extra_dirs` in [`config.json`](config.example.json)) into a dedicated archive path to prevent scraper pollution.
 - **Interactive Preview & Safe Execution**
-  - **Batch & Single Modes**: Auto-merges split season folders belonging to the same TMDB TV ID in batch mode, with side-by-side before/after file previews.
-  - **Manual Match & Season Override**: Double-click any row (or click **Manual Match**) to re-search TMDB or override the target season (`S00`–`S99`) directly onto an existing match.
+  - **Auto / Batch / Single Scan Modes**: The new **Auto** mode detects whether a folder holds a single series, multi-work subfolders, or mixed loose files (grouping loose movies/specials by title and matching each TMDB entry independently). Also handles split-cour folders folded into a single TMDB season (e.g. *Komi-san*) and TV-to-Specials overflow (e.g. *Saki Achiga-hen*).
+  - **Manual Match & Per-Folder Season Override**: Double-click any row (or click **Manual Match**) to re-search TMDB or force a target season (`S00`–`S99`), including individual season overrides per merged subfolder.
   - **Global Collision Detection**: Checks cross-folder and existing-disk conflicts before renaming, pins conflicting rows to the top in red, and offers a copyable conflict details dialog.
   - **Safe File Moves**: Performs two-step case-only renames on Windows, cross-volume move fallback, and automatic empty source directory pruning.
 
