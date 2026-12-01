@@ -26,14 +26,14 @@ Ships as a single lightweight executable with zero runtime dependencies, dark/li
   - **TV Shows / Anime**: `Title (Year)/Season 01/Title S01E01.ext`
     - Routes OVA / SP folders and untagged decimal specials to `Season 00`.
     - Preserves split-part suffixes (`Part1` / `Part 2`), recognizes revision suffixes (`S01E01v2`), and respects explicit season tags on decimal recaps (e.g., `S20E1073.5`).
-    - **TMDB Continuous-Episode Reconciliation**: Automatically distinguishes 1-based seasonal shows from continuous long-running series (such as *One Piece*), preserving continuous episode numbers and realigning drifted local season folders to match TMDB.
-    - **Optional Season & Episode Titles**: Appends TMDB season names (`Season 01（Monogatari）`, skipping generic `Season N` / `第 N 季`) and episode titles (`S01E01 [Title]`).
+    - **TMDB Continuous-Episode Reconciliation**: Automatically distinguishes 1-based seasonal shows from continuous long-running series, preserving continuous episode numbers and realigning drifted local season folders to match TMDB.
+    - **Optional Season & Episode Titles**: Appends TMDB season names (`Season 01（Season Name）`, skipping generic `Season N` / `第 N 季`) and episode titles (`S01E01 [Title]`).
   - **Movies**: `Title (Year)/Title (Year).ext` (preserving multi-disc suffixes such as `-cd1`, `-part2`).
   - **Subtitle Pairing**: Detects `.ass`, `.ssa`, `.srt`, `.vtt`, etc., preserving language/forced suffixes (e.g., `.zh-CN.forced.srt`, `.sc.ass`) alongside the matched video file.
 - **Extras & Bonus Archiving**
   - Automatically isolates bonus directories (`CDs`, `Scans`, `Fonts`, `NCOP&NCED`, `PV`, `menu`, `SPs`, `特典映像`, etc., plus user-defined `custom_extra_dirs` in [`config.json`](config.example.json)) into a dedicated archive path to prevent scraper pollution.
 - **Interactive Preview & Safe Execution**
-  - **Auto / Batch / Single Scan Modes**: The new **Auto** mode detects whether a folder holds a single series, multi-work subfolders, or mixed loose files (grouping loose movies/specials by title and matching each TMDB entry independently). Also handles split-cour folders folded into a single TMDB season (e.g. *Komi-san*) and TV-to-Specials overflow (e.g. *Saki Achiga-hen*).
+  - **Auto / Batch / Single Scan Modes**: The new **Auto** mode detects whether a folder holds a single series, multi-work subfolders, or mixed loose files (grouping loose movies/specials by title and matching each TMDB entry independently). Also handles split-cour folders folded into a single TMDB season and TV-to-Specials overflow.
   - **Manual Match & Per-Folder Season Override**: Double-click any row (or click **Manual Match**) to re-search TMDB or force a target season (`S00`–`S99`), including individual season overrides per merged subfolder.
   - **Global Collision Detection**: Checks cross-folder and existing-disk conflicts before renaming, pins conflicting rows to the top in red, and offers a copyable conflict details dialog.
   - **Safe File Moves**: Performs two-step case-only renames on Windows, cross-volume move fallback, and automatic empty source directory pruning.
