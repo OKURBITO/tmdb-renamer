@@ -2,6 +2,46 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanMode {
+    Batch,
+    Single,
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaTypePref {
+    Tv,
+    Movie,
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl MediaTypePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tv => "tv",
+            Self::Movie => "movie",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TmdbIdTagMode {
+    Emby,
+    Plex,
+    #[default]
+    #[serde(other)]
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -12,8 +52,10 @@ pub struct AppConfig {
     pub archive_extras: bool,
     pub append_ep_title: bool,
     pub append_season_name: bool,
-    pub scan_mode: String,  // "auto" | "batch" | "single"
-    pub media_type: String, // "auto" | "tv" | "movie"
+    pub scan_mode: ScanMode,
+    pub media_type: MediaTypePref,
+    pub id_tag_mode: TmdbIdTagMode,
+    pub keep_version_tag: bool,
     pub dark_mode: bool,
     pub custom_extra_dirs: Vec<String>,
 }
@@ -28,8 +70,10 @@ impl Default for AppConfig {
             archive_extras: true,
             append_ep_title: false,
             append_season_name: false,
-            scan_mode: "auto".to_string(),
-            media_type: "auto".to_string(),
+            scan_mode: ScanMode::Auto,
+            media_type: MediaTypePref::Auto,
+            id_tag_mode: TmdbIdTagMode::None,
+            keep_version_tag: false,
             dark_mode: true,
             custom_extra_dirs: Vec::new(),
         }

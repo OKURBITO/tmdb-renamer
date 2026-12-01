@@ -1,0 +1,355 @@
+use regex::Regex;
+use std::sync::OnceLock;
+
+use super::query::{split_media_ext, SUB_EXT};
+
+const EXTRA_DIRS: &[&str] = &[
+    "cds", "scans", "fonts", "ncop&nced", "ncop", "nced", "pv", "pvs",
+    "menu", "menus", "previews", "preview", "music", "ost", "图集",
+    "sps", "sp", "extras", "extra",
+    "特典映像", "特典", "总集篇", "广播剧", "特别动画",
+    "sample", "samples", "trailers", "trailer", "featurettes",
+];
+
+const EXTRA_FILE_TAGS: &[&str] = &[
+    "[spmv]", "[mmr]", "[mystery camp]", "[tabisuru shima rin]", "nced", "ncop",
+];
+
+const COMMON_RESOLUTIONS: &[i32] = &[480, 576, 720, 1080, 1440, 2160, 4320];
+
+pub(crate) fn cn_num_to_i32(s: &str) -> Option<i32> {
+    if let Ok(v) = s.parse::<i32>() {
+        return Some(v);
+    }
+    match s {
+        "一" => Some(1),
+        "二" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        "十一" => Some(11),
+        "十二" => Some(12),
+        _ => None,
+    }
+}
+
+pub fn detect_season_in_text(text: &str) -> Option<i32> {
+    static RE_SEASON: OnceLock<Regex> = OnceLock::new();
+    static RE_SHORT_S: OnceLock<Regex> = OnceLock::new();
+    static RE_ORD_S: OnceLock<Regex> = OnceLock::new();
+    static RE_CN_S: OnceLock<Regex> = OnceLock::new();
+
+    let re_s = RE_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])Season[\s._-]*0*(\d{1,2})(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re_s.captures(text) {
+        return c[1].parse().ok();
+    }
+    let re_short = RE_SHORT_S.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])S0*(\d{1,2})(?:[\s._\-\[\]()（）]|$)").unwrap()
+    });
+    if let Some(c) = re_short.captures(text) {
+        return c[1].parse().ok();
+    }
+    let re_ord = RE_ORD_S
+        .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)[\s._-]*Season\b").unwrap());
+    if let Some(c) = re_ord.captures(text) {
+        return c[1].parse().ok();
+    }
+    let re_cn = RE_CN_S.get_or_init(|| Regex::new(r"第([一二三四五六七八九十\d]+)季").unwrap());
+    if let Some(c) = re_cn.captures(text) {
+        return cn_num_to_i32(&c[1]);
+    }
+    None
+}
+
+pub fn is_special_folder_name(text: &str) -> bool {
+    static RE_SP: OnceLock<Regex> = OnceLock::new();
+    let re_sp = RE_SP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])(?:ova|oad|sp|sps|special|specials)(?:[^A-Za-z]|$)").unwrap()
+    });
+    re_sp.is_match(text) || text.contains("特别篇") || text.contains("番外")
+}
+
+pub fn detect_season(rel_parts: &[String], fname: &str, root_folder_name: &str) -> i32 {
+    static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    let re_sxe = RE_SXE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])S0*(\d{1,2})E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_sxe.captures(fname) {
+        if let Ok(s) = c[1].parse::<i32>() {
+            return s;
+        }
+    }
+
+    let parent_parts = if rel_parts.len() > 1 {
+        &rel_parts[..rel_parts.len() - 1]
+    } else {
+        &[]
+    };
+    for part in parent_parts.iter().map(|s| s.as_str()).chain(if root_folder_name.is_empty() {
+        None
+    } else {
+        Some(root_folder_name)
+    }) {
+        if let Some(s) = detect_season_in_text(part) {
+            return s;
+        }
+        if is_special_folder_name(part) {
+            return 0;
+        }
+    }
+    1
+}
+
+/// Return true when filename itself contains an explicit `SxxExx` tag.
+pub fn has_explicit_sxe_season(fname: &str) -> bool {
+    static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    let re_sxe = RE_SXE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])S0*\d{1,2}E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    re_sxe.is_match(fname)
+}
+
+fn is_plausible_ep(ep_str: &str) -> bool {
+    let head = ep_str.split('.').next().unwrap_or("");
+    let val: i32 = match head.parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if (1900..=2099).contains(&val) {
+        return false;
+    }
+    if COMMON_RESOLUTIONS.contains(&val) {
+        return false;
+    }
+    true
+}
+
+pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
+    static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    static RE_CN: OnceLock<Regex> = OnceLock::new();
+    static RE_EP: OnceLock<Regex> = OnceLock::new();
+    static RE_E2: OnceLock<Regex> = OnceLock::new();
+    static RE_DASH: OnceLock<Regex> = OnceLock::new();
+    static RE_BRACKET: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAIL: OnceLock<Regex> = OnceLock::new();
+    static RE_LEAD: OnceLock<Regex> = OnceLock::new();
+
+    let (stem, _) = split_media_ext(fname);
+
+    let parse_valid_end = |s_str: &str, m2: Option<regex::Match<'_>>| -> Option<i32> {
+        let e2: i32 = m2?.as_str().parse().ok()?;
+        let e1: i32 = s_str.parse().ok()?;
+        if e2 > e1 && e2 - e1 <= 12 && is_plausible_ep(&e2.to_string()) {
+            Some(e2)
+        } else {
+            None
+        }
+    };
+
+    // Supports S01E01, S01E01-E02, S01E01-02, and hyphenless S01E01E02
+    let re_sxe = RE_SXE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])S\d{1,2}E(\d{1,4}(?:\.\d)?)(?:-?E(\d{1,4})|-(\d{1,4}))?(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re_sxe.captures(&stem) {
+        let e1 = c[1].to_string();
+        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)));
+        return (Some(e1), e2);
+    }
+
+    let re_cn = RE_CN.get_or_init(|| Regex::new(r"第(\d{1,4}(?:\.\d)?)[话話集]").unwrap());
+    if let Some(c) = re_cn.captures(&stem) {
+        return (Some(c[1].to_string()), None);
+    }
+
+    let re_ep = RE_EP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])EP\.?\s*(\d{1,4}(?:\.\d)?)(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re_ep.captures(&stem) {
+        return (Some(c[1].to_string()), None);
+    }
+
+    let re_e2 = RE_E2.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])E(\d{2,4}(?:\.\d)?)(?:-?E(\d{1,4})|-(\d{1,4}))?(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re_e2.captures(&stem) {
+        let e1 = c[1].to_string();
+        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)));
+        return (Some(e1), e2);
+    }
+
+    let re_dash = RE_DASH.get_or_init(|| {
+        Regex::new(r"(?i)\s-\s(\d{1,4}(?:\.\d)?)(?:-E?(\d{1,4}))?(?:v\d+)?(?:\s|\[|\(|_|\.|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_dash.captures(&stem) {
+        if is_plausible_ep(&c[1]) {
+            let e1 = c[1].to_string();
+            let e2 = parse_valid_end(&e1, c.get(2));
+            return (Some(e1), e2);
+        }
+    }
+
+    let re_br = RE_BRACKET
+        .get_or_init(|| Regex::new(r"(?i)\[(\d{1,4}(?:\.\d)?)(?:v\d+)?\]").unwrap());
+    for c in re_br.captures_iter(&stem) {
+        if is_plausible_ep(&c[1]) {
+            return (Some(c[1].to_string()), None);
+        }
+    }
+
+    let re_tr = RE_TRAIL.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._-])(\d{2,3}(?:\.\d)?)(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
+    });
+    if let Some(c) = re_tr.captures(&stem) {
+        if is_plausible_ep(&c[1]) {
+            return (Some(c[1].to_string()), None);
+        }
+    }
+
+    let re_ld =
+        RE_LEAD.get_or_init(|| Regex::new(r"^(\d{1,3}(?:\.\d)?)(?:v\d+)?(?:[\s._-]|$)").unwrap());
+    if let Some(c) = re_ld.captures(&stem) {
+        if is_plausible_ep(&c[1]) {
+            return (Some(c[1].to_string()), None);
+        }
+    }
+
+    (None, None)
+}
+
+pub fn extract_episode(fname: &str) -> Option<String> {
+    extract_episode_range(fname).0
+}
+
+/// Preserve multi-part episode tags like 'Part1' / 'Part 2' to avoid collapsing split episodes.
+pub fn extract_part_tag(fname: &str) -> String {
+    static RE_PART: OnceLock<Regex> = OnceLock::new();
+    let (stem, _) = split_media_ext(fname);
+    let re = RE_PART.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._-])Part\s*0*(\d+)(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re.captures(&stem) {
+        return format!(" - Part{}", &c[1]);
+    }
+    String::new()
+}
+
+pub fn fmt_episode(ep_str: &str) -> String {
+    if let Some((a, b)) = ep_str.split_once('.') {
+        let n: i32 = a.parse().unwrap_or(0);
+        format!("{:02}.{}", n, b)
+    } else {
+        let n: i32 = ep_str.parse().unwrap_or(0);
+        format!("{:02}", n)
+    }
+}
+
+pub fn is_extra_rel(rel_parts: &[String]) -> bool {
+    is_extra_rel_with_custom(rel_parts, &[])
+}
+
+pub fn is_extra_rel_with_custom(rel_parts: &[String], custom_extra_dirs: &[String]) -> bool {
+    static RE_EXTRA_WORD: OnceLock<Regex> = OnceLock::new();
+    if rel_parts.len() > 1 {
+        for p in &rel_parts[..rel_parts.len() - 1] {
+            let pl = p.to_lowercase();
+            if EXTRA_DIRS.contains(&pl.as_str())
+                || pl.contains("[fonts]")
+                || custom_extra_dirs
+                    .iter()
+                    .any(|c| !c.trim().is_empty() && c.trim().to_lowercase() == pl)
+            {
+                return true;
+            }
+        }
+    }
+    let last = match rel_parts.last() {
+        Some(v) => v,
+        None => return false,
+    };
+    let fn_l = last.to_lowercase();
+    if EXTRA_FILE_TAGS.iter().any(|t| fn_l.contains(t)) {
+        return true;
+    }
+    let (stem, ext) = split_media_ext(last);
+    let _ = (SUB_EXT, ext);
+    let re_ew = RE_EXTRA_WORD.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])(?:sample|trailer|teaser|pv\d*|cm\d*|menu\d*|ncop\d*|nced\d*)(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    re_ew.is_match(&stem)
+}
+
+pub(crate) fn extract_movie_part(stem: &str) -> String {
+    static RE_PART: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PART.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])(cd|disc|disk|part|pt)[\s._-]*(\d{1,2})(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re.captures(stem) {
+        let mut label = c[1].to_lowercase();
+        if label == "pt" {
+            label = "part".to_string();
+        }
+        if let Ok(n) = c[2].parse::<i32>() {
+            return format!("-{}{}", label, n);
+        }
+    }
+    String::new()
+}
+
+/// Extract normalized multi-version suffix (e.g. ` - 2160p HDR`, ` - 1080p`, ` - Director's Cut`) when multi-version retention is enabled.
+pub fn extract_version_tag(stem: &str) -> String {
+    static RE_RES: OnceLock<Regex> = OnceLock::new();
+    static RE_ED: OnceLock<Regex> = OnceLock::new();
+
+    let mut tokens: Vec<String> = Vec::new();
+    let re_ed = RE_ED.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(Director'?s[\s._-]?Cut|Extended(?:\s+Cut)?|Theatrical(?:\s+Cut)?|Unrated|IMAX|3D|Remux|导演剪辑版|加长版)(?:[\s._\-\]\)]|$)").unwrap()
+    });
+    if let Some(c) = re_ed.captures(stem) {
+        let ed = c[1].replace(['.', '_'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        tokens.push(ed);
+    }
+
+    let re_res = RE_RES
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(2160p|4K|1080p|720p)(?:[^A-Za-z0-9]|$)").unwrap());
+    if let Some(c) = re_res.captures(stem) {
+        let res = match c[1].to_uppercase().as_str() {
+            "4K" | "2160P" => "2160p".to_string(),
+            other => other.to_lowercase(),
+        };
+        tokens.push(res);
+    }
+
+    static RE_DV: OnceLock<Regex> = OnceLock::new();
+    static RE_HDR: OnceLock<Regex> = OnceLock::new();
+    let re_dv = RE_DV.get_or_init(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])dv(?:[\s._\-\]\)]|$)").unwrap());
+    let re_hdr = RE_HDR.get_or_init(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])hdr(?:[\s._\-\]\)]|$)").unwrap());
+
+    let low = stem.to_lowercase();
+    let has_dovi = low.contains("dovi") || low.contains("dolby vision") || re_dv.is_match(&low);
+    if has_dovi {
+        tokens.push("DoVi".to_string());
+    } else if low.contains("hdr10+") {
+        tokens.push("HDR10+".to_string());
+    } else if low.contains("hdr10") {
+        tokens.push("HDR10".to_string());
+    } else if re_hdr.is_match(&low) {
+        tokens.push("HDR".to_string());
+    }
+
+    if tokens.is_empty() {
+        String::new()
+    } else {
+        format!(" - {}", tokens.join(" "))
+    }
+}

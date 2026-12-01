@@ -25,11 +25,11 @@ Ships as a single lightweight executable with zero runtime dependencies, dark/li
 - **Standard Media Library Naming**
   - **TV Shows / Anime**: `Title (Year)/Season 01/Title S01E01.ext`
     - Routes OVA / SP folders and untagged decimal specials to `Season 00`.
-    - Preserves split-part suffixes (`Part1` / `Part 2`), recognizes revision suffixes (`S01E01v2`), and respects explicit season tags on decimal recaps (e.g., `S20E1073.5`).
-    - **TMDB Continuous-Episode Reconciliation**: Automatically distinguishes 1-based seasonal shows from continuous long-running series, preserving continuous episode numbers and realigning drifted local season folders to match TMDB.
-    - **Optional Season & Episode Titles**: Appends TMDB season names (`Season 01（Season Name）`, skipping generic `Season N` / `第 N 季`) and episode titles (`S01E01 [Title]`).
-  - **Movies**: `Title (Year)/Title (Year).ext` (preserving multi-disc suffixes such as `-cd1`, `-part2`).
-  - **Subtitle Pairing**: Detects `.ass`, `.ssa`, `.srt`, `.vtt`, etc., preserving language/forced suffixes (e.g., `.zh-CN.forced.srt`, `.sc.ass`) alongside the matched video file.
+    - Preserves split-part suffixes (`Part1` / `Part 2`), recognizes revision suffixes (`S01E01v2`) and hyphenless double episodes (`S01E01E02`), and respects explicit season tags on decimal recaps (e.g., `S20E1073.5`).
+    - **TMDB Continuous-Episode Reconciliation & Standalone Sequel Splitting**: Automatically distinguishes 1-based seasonal shows from continuous long-running series, realigns drifted local season folders, and automatically splits local `Season 02+` folders that live as separate standalone entries on TMDB.
+    - **Optional Titles, ID Tags & Multi-Version Support**: Appends TMDB season names (`Season 01（Season Name）`), episode titles (`S01E01 [Title]`, filtering generic placeholders), optional root folder TMDB ID tags (`[tmdbid=]` / `{tmdb-}`), and optional version suffixes (`2160p HDR` / `1080p` / `Director's Cut`).
+  - **Movies**: `Title (Year)/Title (Year).ext` (preserving multi-disc suffixes such as `-cd1`, `-part2`, plus optional multi-version tags).
+  - **Subtitle & External Audio Pairing**: Detects `.ass`, `.ssa`, `.srt`, `.vtt`, `.mks`, `.mka`, etc., preserving language/forced suffixes (e.g., `.zh-CN.forced.srt`, `.sc.mks`) alongside the matched video file.
 - **Extras & Bonus Archiving**
   - Automatically isolates bonus directories (`CDs`, `Scans`, `Fonts`, `NCOP&NCED`, `PV`, `menu`, `SPs`, `特典映像`, etc., plus user-defined `custom_extra_dirs` in [`config.json`](config.example.json)) into a dedicated archive path to prevent scraper pollution.
 - **Interactive Preview & Safe Execution**

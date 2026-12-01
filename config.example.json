@@ -8,6 +8,8 @@
   "append_season_name": false,
   "scan_mode": "auto",
   "media_type": "auto",
+  "id_tag_mode": "none",
+  "keep_version_tag": false,
   "dark_mode": true,
   "custom_extra_dirs": []
 }

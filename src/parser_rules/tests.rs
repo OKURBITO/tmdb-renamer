@@ -1,0 +1,690 @@
+use super::*;
+use crate::tmdb_client::TMDBMatch;
+use std::fs;
+
+#[test]
+fn test_clean_query_name_cases() {
+    let (q, yr, g) = clean_query_name(
+        "A.Ninja.and.an.Assassin.Under.One.Roof.S01.1080p.BluRay.Opus.2.0.x265-YURASUKA",
+    );
+    assert_eq!(q, "A Ninja and an Assassin Under One Roof");
+    assert_eq!(yr, None);
+    assert_eq!(g, "auto");
+
+    let (q, yr, _) = clean_query_name("[VCB-Studio] 胆大党 (2024) [1080p HEVC]");
+    assert_eq!(q, "胆大党");
+    assert_eq!(yr.as_deref(), Some("2024"));
+
+    let (q, yr, _) = clean_query_name("Spy.x.Family.2022.S02.1080p.WEB-DL.x265-Group");
+    assert_eq!(q, "Spy x Family");
+    assert_eq!(yr.as_deref(), Some("2022"));
+
+    // Future/scifi title numbers must NOT be misparsed as release years
+    let (q, yr, _) = clean_query_name("Blade Runner 2049.2160p.BluRay");
+    assert_eq!(q, "Blade Runner 2049");
+    assert_eq!(yr, None);
+
+    let (q, yr, _) = clean_query_name("Blade Runner 2049 (2017) [2160p HDR]");
+    assert_eq!(q, "Blade Runner 2049");
+    assert_eq!(yr.as_deref(), Some("2017"));
+
+    let (q, yr, _) = clean_query_name("Cyberpunk 2077 Edgerunners");
+    assert_eq!(q, "Cyberpunk 2077 Edgerunners");
+    assert_eq!(yr, None);
+}
+
+#[test]
+fn test_detect_season_cases() {
+    assert_eq!(
+        detect_season(
+            &["Spy.x.Family.S01E01.mkv".into()],
+            "Spy.x.Family.S01E01.mkv",
+            "Spy x Family (2022)"
+        ),
+        1
+    );
+    assert_eq!(
+        detect_season(
+            &["ep01.mkv".into()],
+            "ep01.mkv",
+            "Some.Show.1080p.BluRay.Opus 2.0"
+        ),
+        1
+    );
+    assert_eq!(detect_season(&["OVA".into(), "01.mkv".into()], "01.mkv", "Show"), 0);
+    assert_eq!(detect_season(&["ep01.mkv".into()], "ep01.mkv", "Show 第二季"), 2);
+    assert!(!is_extra_rel(&["爆炸".into(), "[DBD-Raws][Explosion][01].mkv".into()]));
+    assert!(is_extra_rel_with_custom(
+        &["爆炸".into(), "[DBD-Raws][Explosion][01].mkv".into()],
+        &["爆炸".into()]
+    ));
+}
+
+#[test]
+fn test_extract_episode_and_part_cases() {
+    assert_eq!(
+        extract_episode("[SubGroup] Show Name [2024] - 05 [1080p].mkv").as_deref(),
+        Some("05")
+    );
+    assert_eq!(extract_episode("86 -Eighty Six- 01.mkv").as_deref(), Some("01"));
+    assert_eq!(extract_episode("Show.S00E05.5.mkv").as_deref(), Some("05.5"));
+    assert_eq!(extract_episode("第07集.mkv").as_deref(), Some("07"));
+    assert_eq!(
+        extract_episode("[Judas] Gintama - Mr. Ginpachi - S01E01v2.mkv").as_deref(),
+        Some("01")
+    );
+    assert_eq!(extract_episode("Show EP03v2.mkv").as_deref(), Some("03"));
+    assert_eq!(extract_episode("Show E12v3.mkv").as_deref(), Some("12"));
+    assert_eq!(extract_episode("04v2.mkv").as_deref(), Some("04"));
+    // Hyphenless double episode
+    assert_eq!(extract_episode_range("Show.S01E01E02.1080p.mkv"), (Some("01".into()), Some(2)));
+    assert_eq!(
+        detect_season(
+            &["[Judas] Gintama - Mr. Ginpachi - S02E01v2.mkv".into()],
+            "[Judas] Gintama - Mr. Ginpachi - S02E01v2.mkv",
+            "Show"
+        ),
+        2
+    );
+    assert_eq!(extract_part_tag("Show S01E01 Part 2.mkv"), " - Part2");
+    assert_eq!(extract_part_tag("Show S01E01.Part1.mkv"), " - Part1");
+}
+
+#[test]
+fn test_split_media_ext_cases() {
+    assert_eq!(
+        split_media_ext("A.Ninja.S01E01.1080p.BluRay.x265.srt"),
+        ("A.Ninja.S01E01.1080p.BluRay.x265".into(), ".srt".into())
+    );
+    assert_eq!(
+        split_media_ext("Show S01E01.zh-CN.forced.srt"),
+        ("Show S01E01".into(), ".zh-CN.forced.srt".into())
+    );
+    assert!(is_media_filename("Show.S01E01.mks"));
+    assert!(is_media_filename("Show.S01E01.mka"));
+    assert_eq!(split_media_ext("Show S01E01.sc.mks"), ("Show S01E01".into(), ".sc.mks".into()));
+    assert_eq!(split_media_ext("Show S01E01.jp.mka"), ("Show S01E01".into(), ".jp.mka".into()));
+}
+
+#[test]
+fn test_attach_episode_and_season_names() {
+    let items = vec![
+        RenameItem {
+            src: PathBuf::from("a.mkv"),
+            dst: PathBuf::from("/tmp/物语系列 (2009)/Season 01/物语系列 S01E01 - Part1.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("b.mkv"),
+            dst: PathBuf::from("/tmp/物语系列 (2009)/Season 02/物语系列 S02E01.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("c.mkv"),
+            dst: PathBuf::from("/tmp/物语系列 (2009)/Season 00/物语系列 S00E05.5.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("d.mkv"),
+            dst: PathBuf::from("/tmp/物语系列 (2009)/Season 02/物语系列 S02E02 - 2160p HDR.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let (out1, cols1, warn1) = attach_episode_titles(
+        items,
+        |_tid, s| {
+            let mut m = HashMap::new();
+            if s == 1 {
+                m.insert(1, "黑仪重蟹 其之一".into());
+            } else {
+                m.insert(1, "第 1 集".into()); // placeholder -> must be filtered out
+                m.insert(2, "Episode 2".into()); // placeholder -> must be filtered out
+            }
+            m.insert(5, "第五话".into());
+            Ok(m)
+        },
+        123,
+    );
+    assert!(cols1.is_empty() && warn1.is_none());
+    assert_eq!(
+        out1[0].dst.file_name().unwrap().to_str().unwrap(),
+        "物语系列 S01E01 - Part1 [黑仪重蟹 其之一].mkv"
+    );
+    assert_eq!(out1[1].dst.file_name().unwrap().to_str().unwrap(), "物语系列 S02E01.mkv");
+    assert_eq!(out1[2].dst.file_name().unwrap().to_str().unwrap(), "物语系列 S00E05.5.mkv");
+    assert_eq!(
+        out1[3].dst.file_name().unwrap().to_str().unwrap(),
+        "物语系列 S02E02 - 2160p HDR.mkv"
+    );
+
+    let (out2, cols2, warn2) = attach_season_names(
+        out1,
+        |_tid| {
+            let mut m = HashMap::new();
+            m.insert(1, "化物语".into());
+            m.insert(2, "第 2 季".into());
+            Ok(m)
+        },
+        123,
+    );
+    assert!(cols2.is_empty() && warn2.is_none());
+    assert_eq!(
+        out2[0].dst.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+        "Season 01（化物语）"
+    );
+    assert_eq!(
+        out2[1].dst.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+        "Season 02"
+    );
+}
+
+#[test]
+fn test_season_override_overrides_filename_s01() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_season_override_{}", stamp));
+    let src_dir = root.join("数码宝贝大冒险02 (2000)");
+    let s02_dir = src_dir.join("Season 02");
+    fs::create_dir_all(&s02_dir).unwrap();
+    let sample = s02_dir.join("数码宝贝大冒险02 S01E46.mkv");
+    fs::write(&sample, b"").unwrap();
+
+    let (items_auto, cols_auto) = build_multi_folder_items(
+        std::slice::from_ref(&src_dir),
+        &root,
+        "数码宝贝 (1999)",
+        "tv",
+        false,
+        None,
+        None,
+        true,
+        &[],
+    );
+    assert!(cols_auto.is_empty());
+    assert!(items_auto[0].dst.to_string_lossy().contains("Season 01"));
+
+    let (items_forced, cols_forced) = build_multi_folder_items(
+        std::slice::from_ref(&src_dir),
+        &root,
+        "数码宝贝 (1999)",
+        "tv",
+        false,
+        None,
+        Some(2),
+        true,
+        &[],
+    );
+    assert!(cols_forced.is_empty());
+    let dst_str = items_forced[0].dst.to_string_lossy().replace('\\', "/");
+    assert!(dst_str.ends_with("数码宝贝 (1999)/Season 02/数码宝贝 S02E46.mkv"), "got {}", dst_str);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_mixed_src_dirs_and_src_files_and_id_tags_and_versions() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_mixed_{}", stamp));
+    let s01_dir = root.join("Show S01");
+    fs::create_dir_all(&s01_dir).unwrap();
+    let f1 = s01_dir.join("Show.S01E01.1080p.mkv");
+    let f2 = root.join("Show.S02E01.2160p.HDR.mkv");
+    fs::write(&f1, b"").unwrap();
+    fs::write(&f2, b"").unwrap();
+
+    let plan = FolderPlan {
+        src_dir: s01_dir.clone(),
+        src_dirs: vec![s01_dir.clone()],
+        src_files: vec![f2.clone()],
+        target_parent_dir: root.clone(),
+        folder_name: "Show".into(),
+        query: "Show".into(),
+        year_hint: Some("2024".into()),
+        media_type: "tv".into(),
+        display_title: "Show (2024)".into(),
+        tmdb_id: 98765,
+        season_override: None,
+        folder_season_overrides: BTreeMap::new(),
+        items: Vec::new(),
+        collisions: Vec::new(),
+        status: String::new(),
+        executed: false,
+    };
+
+    let (items, cols) = build_plan_items_with_opts(
+        &plan,
+        &BuildPlanOptions {
+            archive_extras: false,
+            extras_root_dir: None,
+            apply_continuous_offset: false,
+            custom_extra_dirs: &[],
+            id_tag_mode: TmdbIdTagMode::Emby,
+            keep_version_tag: true,
+        },
+    );
+    assert!(cols.is_empty());
+    assert_eq!(items.len(), 2, "must include both src_dirs and src_files");
+    let paths: Vec<String> = items.iter().map(|i| i.dst.to_string_lossy().replace('\\', "/")).collect();
+    assert!(paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 01/Show S01E01 - 1080p.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 02/Show S02E01 - 2160p HDR.mkv")), "{:?}", paths);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reconcile_continuous_and_seasonal_offsets() {
+    let items = vec![
+        RenameItem {
+            src: PathBuf::from("01.mkv"),
+            dst: PathBuf::from("/tmp/航海王 (1999)/Season 01/航海王 S01E01.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("61.mkv"),
+            dst: PathBuf::from("/tmp/航海王 (1999)/Season 01/航海王 S01E61.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("62.mkv"),
+            dst: PathBuf::from("/tmp/航海王 (1999)/Season 02/航海王 S02E62.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("892.mkv"),
+            dst: PathBuf::from("/tmp/航海王 (1999)/Season 20/航海王 S20E892.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("1073.5.mkv"),
+            dst: PathBuf::from("/tmp/航海王 (1999)/Season 20/航海王 S20E1073.5.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+
+    let seasons_map = |_tid| {
+        let mut m = HashMap::new();
+        m.insert(1, "第1季 东海篇".to_string());
+        m.insert(2, "第2季 伟大航路突入篇".to_string());
+        m.insert(20, "第20季 世界会议篇".to_string());
+        m.insert(21, "第21季 和之国篇".to_string());
+        Ok(m)
+    };
+    let ep_fetcher = |_tid, s| {
+        let mut m = HashMap::new();
+        match s {
+            1 => {
+                m.insert(1, "我是路飞！".into());
+                m.insert(61, "愤怒的结局！".into());
+            }
+            2 => {
+                m.insert(62, "第一道障碍？".into());
+            }
+            20 => {
+                m.insert(878, "世界震惊".into());
+            }
+            21 => {
+                m.insert(892, "和之国".into());
+                m.insert(1073, "无路可逃！".into());
+            }
+            _ => {}
+        }
+        Ok(m)
+    };
+
+    let (rec, cols, warn) = reconcile_tv_episodes(items, seasons_map, ep_fetcher, 37854);
+    assert!(cols.is_empty() && warn.is_none());
+    let (titled, cols2, _) = attach_episode_titles(rec, ep_fetcher, 37854);
+    assert!(cols2.is_empty());
+
+    let paths: Vec<String> = titled
+        .iter()
+        .map(|x| x.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/航海王 S02E62 [第一道障碍？].mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 21/航海王 S21E892 [和之国].mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 21/航海王 S21E1073.5.mkv")), "{:?}", paths);
+
+    let s_items = vec![
+        RenameItem {
+            src: PathBuf::from("12.mkv"),
+            dst: PathBuf::from("/tmp/Show (2020)/Season 01/Show S01E12.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("13.mkv"),
+            dst: PathBuf::from("/tmp/Show (2020)/Season 02/Show S02E13.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let (s_rec, _, _) = reconcile_tv_episodes(
+        s_items,
+        |_| Ok(HashMap::from([(1, "第1季".into()), (2, "第2季".into())])),
+        |_, s| {
+            if s == 1 {
+                Ok(HashMap::from([(1, "Ep1".into()), (12, "Ep12".into())]))
+            } else {
+                Ok(HashMap::from([(1, "S2Ep1".into()), (2, "S2Ep2".into())]))
+            }
+        },
+        999,
+    );
+    assert!(s_rec.iter().any(|x| x.dst.to_string_lossy().ends_with("Show S02E01.mkv")));
+}
+
+#[test]
+fn test_decimal_ep_preserves_explicit_season() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_dec_{}", stamp));
+    let s20 = root.join("海贼王 (1999)").join("Season 20");
+    fs::create_dir_all(&s20).unwrap();
+    fs::write(s20.join("海贼王 S20E1073.5.mkv"), b"").unwrap();
+    let (items, _) = build_multi_folder_items(
+        std::slice::from_ref(&root.join("海贼王 (1999)")),
+        &root,
+        "航海王 (1999)",
+        "tv",
+        false,
+        None,
+        None,
+        false,
+        &[],
+    );
+    let dst = items[0].dst.to_string_lossy().replace('\\', "/");
+    assert!(dst.ends_with("Season 20/航海王 S20E1073.5.mkv"), "got {}", dst);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_flat_absolute_pack_splits_into_tmdb_seasons_like_gintama() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_gintama_{}", stamp));
+    let src = root.join("银魂");
+    fs::create_dir_all(&src).unwrap();
+    for name in [
+        "[Anime Time] Gintama - 001-002.mkv",
+        "[Anime Time] Gintama - 003.mkv",
+        "[Anime Time] Gintama - 050.mkv",
+        "[Anime Time] Gintama - 100.mkv",
+    ] {
+        fs::write(src.join(name), b"").unwrap();
+    }
+
+    let (items, cols) = build_multi_folder_items(
+        std::slice::from_ref(&src),
+        &root,
+        "银魂 (2006)",
+        "tv",
+        false,
+        None,
+        None,
+        false,
+        &[],
+    );
+    assert!(cols.is_empty());
+
+    let seasons_fn = |_tid| {
+        Ok(HashMap::from([
+            (1, "其之壹".into()),
+            (2, "其之贰".into()),
+            (3, "其之叁".into()),
+        ]))
+    };
+    let ep_fn = |_tid, s| match s {
+        1 => Ok((1..=49).map(|i| (i, format!("S1E{}", i))).collect()),
+        2 => Ok((1..=50).map(|i| (i, format!("S2E{}", i))).collect()),
+        3 => Ok((1..=51).map(|i| (i, format!("S3E{}", i))).collect()),
+        _ => Ok(HashMap::new()),
+    };
+
+    let (rec, cols2, warn) = reconcile_tv_episodes(items, seasons_fn, ep_fn, 57041);
+    assert!(cols2.is_empty() && warn.is_none());
+    let (titled, cols3, _) = attach_episode_titles(rec, ep_fn, 57041);
+    assert!(cols3.is_empty());
+
+    let paths: Vec<String> = titled
+        .iter()
+        .map(|x| x.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 01/银魂 S01E01-E02 [S1E1].mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 01/银魂 S01E03 [S1E3].mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/银魂 S02E01 [S2E1].mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 03/银魂 S03E01 [S3E1].mkv")), "{:?}", paths);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reconcile_seasonal_offset_with_missing_episode() {
+    let items = vec![
+        RenameItem {
+            src: PathBuf::from("12.mkv"),
+            dst: PathBuf::from("/tmp/Show (2020)/Season 01/Show S01E12.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("14.mkv"),
+            dst: PathBuf::from("/tmp/Show (2020)/Season 02/Show S02E14.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let (rec, cols, _) = reconcile_tv_episodes(
+        items,
+        |_| Ok(HashMap::from([(1, "第1季".into()), (2, "第2季".into())])),
+        |_, s| {
+            if s == 1 {
+                Ok((1..=12).map(|i| (i, format!("Ep{}", i))).collect())
+            } else {
+                Ok((1..=12).map(|i| (i, format!("S2Ep{}", i))).collect())
+            }
+        },
+        888,
+    );
+    assert!(cols.is_empty());
+    assert!(
+        rec.iter().any(|x| x.dst.to_string_lossy().ends_with("Show S02E02.mkv")),
+        "{:?}",
+        rec.iter().map(|x| &x.dst).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_komi_split_cours_merge_into_tmdb_s01() {
+    let items = vec![
+        RenameItem {
+            src: PathBuf::from("01.mkv"),
+            dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 01/古见同学有交流障碍症 S01E01.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("12.mkv"),
+            dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 01/古见同学有交流障碍症 S01E12.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("13.mkv"),
+            dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 02/古见同学有交流障碍症 S02E13.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("24.mkv"),
+            dst: PathBuf::from("/tmp/古见同学有交流障碍症 (2021)/Season 02/古见同学有交流障碍症 S02E24.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let (rec, cols, warn) = reconcile_tv_episodes(
+        items,
+        |_| Ok(HashMap::from([(1, "古见同学有交流障碍症".into())])),
+        |_, s| {
+            if s == 1 {
+                Ok((1..=24).map(|i| (i, format!("交流{:02}", i))).collect())
+            } else {
+                Ok(HashMap::new())
+            }
+        },
+        123876,
+    );
+    assert!(cols.is_empty() && warn.is_none());
+    let paths: Vec<String> = rec.iter().map(|x| x.dst.to_string_lossy().replace('\\', "/")).collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 01/古见同学有交流障碍症 S01E13.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 01/古见同学有交流障碍症 S01E24.mkv")), "{:?}", paths);
+}
+
+#[test]
+fn test_saki_achiga_overflow_and_bijective_merge() {
+    let items = vec![
+        RenameItem {
+            src: PathBuf::from("01.mkv"),
+            dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E01.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("13.mkv"),
+            dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E13.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: PathBuf::from("16.mkv"),
+            dst: PathBuf::from("/tmp/阿知贺篇 (2012)/Season 01/阿知贺篇 S01E16.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let (rec, cols, _) = reconcile_tv_episodes(
+        items,
+        |_| Ok(HashMap::from([(0, "特别篇".into()), (1, "阿知贺篇".into())])),
+        |_, s| {
+            if s == 1 {
+                Ok((1..=12).map(|i| (i, format!("第{}局", i))).collect())
+            } else {
+                Ok(HashMap::from([
+                    (1, "第13局 混战".into()),
+                    (2, "第14局 憧憬".into()),
+                    (3, "第15局 激化".into()),
+                    (4, "第16局 轨迹".into()),
+                ]))
+            }
+        },
+        69038,
+    );
+    assert!(cols.is_empty());
+    let paths: Vec<String> = rec.iter().map(|x| x.dst.to_string_lossy().replace('\\', "/")).collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 00/阿知贺篇 S00E01.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 00/阿知贺篇 S00E04.mkv")), "{:?}", paths);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_saki_{}", stamp));
+    let d1 = root.join("Saki");
+    let d2 = root.join("Saki Zenkoku Hen");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    for i in 1..=25 {
+        fs::write(d1.join(format!("Saki [{:02}].mkv", i)), b"").unwrap();
+    }
+    for i in 1..=13 {
+        fs::write(d2.join(format!("Zenkoku [{:02}].mkv", i)), b"").unwrap();
+    }
+    let counts = BTreeMap::from([(1, 25usize), (2, 13usize)]);
+    let inferred = infer_merged_folder_seasons(&[d1.clone(), d2.clone()], &counts, &[]).unwrap();
+    assert_eq!(inferred.get(&path_key(&d1)), Some(&Some(1)));
+    assert_eq!(inferred.get(&path_key(&d2)), Some(&Some(2)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_clean_file_group_query_groups_multi_works() {
+    let (q1, _, _) = clean_file_group_query("[Anime Time] Gintama Special - The Semi-Final - 01.mkv");
+    let (q2, _, _) = clean_file_group_query("[Anime Time] Gintama Special - The Semi-Final - 02.chs.ass");
+    let (qm, _, gm) = clean_file_group_query("[Anime Time] Gekijouban Gintama - Shinyaku Benizakura Hen.mkv");
+    assert_eq!(q1, "Gintama Special - The Semi-Final");
+    assert_eq!(q1, q2);
+    assert_eq!(qm, "Gekijouban Gintama - Shinyaku Benizakura Hen");
+    assert_eq!(gm, "movie");
+}
+
+#[test]
+fn test_dir_looks_like_tv_cases() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_tv_hint_{}", stamp));
+    let tv_seasons = root.join("SeriesA").join("Season 01");
+    let movie_dir = root.join("MovieA");
+    fs::create_dir_all(&tv_seasons).unwrap();
+    fs::create_dir_all(&movie_dir).unwrap();
+    fs::write(tv_seasons.join("ep01.mkv"), b"").unwrap();
+    fs::write(movie_dir.join("MovieA.2020.1080p.mkv"), b"").unwrap();
+
+    assert!(dir_looks_like_tv(&root.join("SeriesA")));
+    assert!(!dir_looks_like_tv(&movie_dir));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_sequel_queries_and_scoring() {
+    let bases = build_sequel_base_names(&["地球脉动 (2006)", "Planet Earth"]);
+    assert_eq!(bases, vec!["地球脉动".to_string(), "Planet Earth".to_string()]);
+
+    let qs2 = build_sequel_search_queries(&bases, 2);
+    assert!(qs2.contains(&"地球脉动 II".to_string()));
+    assert!(qs2.contains(&"地球脉动2".to_string()));
+    assert!(qs2.contains(&"地球脉动第二季".to_string()));
+    assert!(qs2.contains(&"Planet Earth II".to_string()));
+
+    let pe2 = TMDBMatch {
+        tmdb_id: 68595,
+        media_type: "tv".into(),
+        title: "地球脉动 II".into(),
+        original_title: "Planet Earth II".into(),
+        year: "2016".into(),
+        overview: String::new(),
+    };
+    let pe3 = TMDBMatch {
+        tmdb_id: 116156,
+        media_type: "tv".into(),
+        title: "地球脉动 III".into(),
+        original_title: "Planet Earth III".into(),
+        year: "2023".into(),
+        overview: String::new(),
+    };
+    let s1_pe2: HashMap<i32, String> = (1..=6).map(|i| (i, format!("Ep{}", i))).collect();
+    let s1_pe3: HashMap<i32, String> = (1..=8).map(|i| (i, format!("Ep{}", i))).collect();
+
+    let local_s2: Vec<i32> = (1..=6).collect();
+    let local_s2_with_extra: Vec<i32> = (1..=7).collect();
+    let local_s3: Vec<i32> = (1..=8).collect();
+
+    assert!(score_sequel_candidate(&pe2, &s1_pe2, &bases, 2, &local_s2, Some(2006)).is_some());
+    // Tolerates 1 uncatalogued recap/special episode (6/7 >= 85%)
+    assert!(score_sequel_candidate(&pe2, &s1_pe2, &bases, 2, &local_s2_with_extra, Some(2006)).is_some());
+    assert!(score_sequel_candidate(&pe3, &s1_pe3, &bases, 2, &local_s2, Some(2006)).is_none());
+
+    assert!(score_sequel_candidate(&pe3, &s1_pe3, &bases, 3, &local_s3, Some(2016)).is_some());
+    assert!(score_sequel_candidate(&pe2, &s1_pe2, &bases, 3, &local_s3, Some(2016)).is_none());
+
+    let bp_bases = build_sequel_base_names(&["蓝色星球 (2001)", "The Blue Planet"]);
+    assert!(bp_bases.contains(&"Blue Planet".to_string()));
+    let bp2 = TMDBMatch {
+        tmdb_id: 74313,
+        media_type: "tv".into(),
+        title: "蓝色星球2".into(),
+        original_title: "Blue Planet II".into(),
+        year: "2017".into(),
+        overview: String::new(),
+    };
+    let s1_bp2: HashMap<i32, String> = (1..=7).map(|i| (i, format!("Ep{}", i))).collect();
+    assert!(score_sequel_candidate(&bp2, &s1_bp2, &bp_bases, 2, &(1..=7).collect::<Vec<_>>(), Some(2001)).is_some());
+}

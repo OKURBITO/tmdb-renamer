@@ -39,12 +39,14 @@ pub struct TvMeta {
     pub seasons: HashMap<i32, String>,
 }
 
+type SeasonCacheMap = Arc<Mutex<HashMap<(i64, i32), HashMap<i32, String>>>>;
+
 #[derive(Clone)]
 pub struct TMDBClient {
     credential: String,
     agent: ureq::Agent,
     max_retries: usize,
-    season_cache: Arc<Mutex<HashMap<(i64, i32), HashMap<i32, String>>>>,
+    season_cache: SeasonCacheMap,
     tv_meta_cache: Arc<Mutex<HashMap<i64, TvMeta>>>,
 }
 
@@ -363,9 +365,32 @@ impl TMDBClient {
         }
         if let Some(yr) = year {
             if endpoint == "/search/multi" {
-                results.sort_by_key(|m| if m.year == yr { 0 } else { 1 });
+                sort_matches_by_year_hint(&mut results, Some(yr));
             }
         }
         Ok(results)
     }
+}
+
+/// Stable-sort TMDB candidates by proximity to `year_hint` (exact -> ±1 yr -> ±2 yrs -> rest).
+pub fn sort_matches_by_year_hint(matches: &mut [TMDBMatch], year_hint: Option<&str>) {
+    let hint_yr: i32 = match year_hint.and_then(|s| s.trim().parse::<i32>().ok()) {
+        Some(y) => y,
+        None => return,
+    };
+    matches.sort_by_key(|m| match m.year.trim().parse::<i32>() {
+        Ok(cy) => {
+            let diff = (cy - hint_yr).abs();
+            if diff == 0 {
+                0
+            } else if diff == 1 {
+                1
+            } else if diff <= 2 {
+                2
+            } else {
+                3
+            }
+        }
+        Err(_) => 3,
+    });
 }
