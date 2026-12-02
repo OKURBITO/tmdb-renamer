@@ -72,6 +72,83 @@ mod gui {
         }
     }
 
+    fn open_path_in_explorer(path: &Path) {
+        use std::os::windows::process::CommandExt;
+        if path.is_file() {
+            let escaped = path.to_string_lossy().replace('"', "");
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", escaped))
+                .spawn();
+            return;
+        }
+        let target = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent().filter(|p| p.is_dir())
+        };
+        if let Some(dir) = target {
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+
+    fn parse_custom_extra_dirs(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for part in text.split([',', '，', '\n', '\r']) {
+            let t = part.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SummaryFilter {
+        All,
+        Issues,
+        Unmatched,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreviewFilter {
+        All,
+        MainOnly,
+        ExtraOnly,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct ScanConfigSnapshot {
+        media_dir_key: String,
+        scan_mode: ScanMode,
+        media_type: MediaTypePref,
+        archive_extras: bool,
+        extras_dir_key: String,
+        custom_extra_dirs: Vec<String>,
+        append_ep_title: bool,
+        append_season_name: bool,
+        id_tag_mode: TmdbIdTagMode,
+        keep_version_tag: bool,
+        ignore_metadata_files: bool,
+    }
+
+    impl ScanConfigSnapshot {
+        fn from_cfg(cfg: &AppConfig) -> Self {
+            Self {
+                media_dir_key: path_key(&norm_path_str(&cfg.media_dir)),
+                scan_mode: cfg.scan_mode,
+                media_type: cfg.media_type,
+                archive_extras: cfg.archive_extras,
+                extras_dir_key: path_key(&norm_path_str(&cfg.extras_dir)),
+                custom_extra_dirs: cfg.custom_extra_dirs.clone(),
+                append_ep_title: cfg.append_ep_title,
+                append_season_name: cfg.append_season_name,
+                id_tag_mode: cfg.id_tag_mode,
+                keep_version_tag: cfg.keep_version_tag,
+                ignore_metadata_files: cfg.ignore_metadata_files,
+            }
+        }
+    }
+
     const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
 
     #[derive(Clone, Copy)]
@@ -261,6 +338,7 @@ mod gui {
         ScanDone {
             plans: Vec<FolderPlan>,
             warnings: Vec<String>,
+            cfg_snapshot: ScanConfigSnapshot,
         },
         ManualSearchDone {
             idx: usize,
@@ -311,10 +389,16 @@ mod gui {
     struct RenamerApp {
         cfg: AppConfig,
         show_api_key: bool,
-        config_collapsed: bool,
+        show_settings: bool,
+        custom_extra_dirs_text: String,
         plans: Vec<FolderPlan>,
+        plan_checked: Vec<bool>,
         selected_idx: Option<usize>,
+        summary_filter: SummaryFilter,
+        preview_filter: PreviewFilter,
         preview_rows: Vec<(usize, bool)>,
+        last_scan_cfg: Option<ScanConfigSnapshot>,
+        top_pane_ratio: Option<f32>,
         status: String,
         busy: bool,
         tx: Sender<WorkerMsg>,
@@ -392,14 +476,22 @@ mod gui {
             let (tx, rx) = mpsc::channel();
             let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], APP_ICON_RGBA);
             let logo_tex = Some(ctx.load_texture("app_logo", img, egui::TextureOptions::LINEAR));
+            let cfg = AppConfig::load();
+            let custom_extra_dirs_text = cfg.custom_extra_dirs.join(", ");
             Self {
-                cfg: AppConfig::load(),
+                cfg,
                 show_api_key: false,
-                config_collapsed: false,
+                show_settings: false,
+                custom_extra_dirs_text,
                 plans: Vec::new(),
+                plan_checked: Vec::new(),
                 selected_idx: None,
+                summary_filter: SummaryFilter::All,
+                preview_filter: PreviewFilter::All,
                 preview_rows: Vec::new(),
-                status: "就绪 · 请配置 TMDB Key 并选择媒体目录".to_string(),
+                last_scan_cfg: None,
+                top_pane_ratio: None,
+                status: "就绪 · 支持拖入文件夹或选择目录后开始扫描".to_string(),
                 busy: false,
                 tx,
                 rx,
@@ -418,6 +510,22 @@ mod gui {
             }
         }
 
+        fn apply_picked_media_dir(&mut self, raw: &Path) {
+            let target = if raw.is_file() {
+                raw.parent().unwrap_or(raw)
+            } else {
+                raw
+            };
+            let s = norm_path_str(&target.to_string_lossy());
+            self.cfg.media_dir = s.to_string_lossy().to_string();
+            if self.cfg.extras_dir.trim().is_empty() {
+                if let Some(parent) = s.parent() {
+                    self.cfg.extras_dir = parent.join("特典归档").to_string_lossy().to_string();
+                }
+            }
+            self.cfg.save();
+        }
+
         fn rebuild_preview_cache(&mut self) {
             self.preview_rows.clear();
             let idx = match self.selected_idx {
@@ -429,28 +537,37 @@ mod gui {
                 None => return,
             };
             let col_keys: HashSet<String> = p.collisions.iter().cloned().collect();
+            let allow_main = matches!(self.preview_filter, PreviewFilter::All | PreviewFilter::MainOnly);
+            let allow_extra = matches!(self.preview_filter, PreviewFilter::All | PreviewFilter::ExtraOnly);
             for (i, it) in p.items.iter().enumerate() {
-                if col_keys.contains(&path_key(&it.dst)) {
+                if col_keys.contains(&path_key(&it.dst))
+                    && ((it.kind != ItemKind::Extra && allow_main)
+                        || (it.kind == ItemKind::Extra && allow_extra))
+                {
                     self.preview_rows.push((i, true));
                 }
             }
-            for (i, it) in p.items.iter().enumerate() {
-                if it.kind == ItemKind::Main && !col_keys.contains(&path_key(&it.dst)) {
-                    self.preview_rows.push((i, false));
+            if allow_main {
+                for (i, it) in p.items.iter().enumerate() {
+                    if it.kind == ItemKind::Main && !col_keys.contains(&path_key(&it.dst)) {
+                        self.preview_rows.push((i, false));
+                    }
+                }
+                for (i, it) in p.items.iter().enumerate() {
+                    if it.kind == ItemKind::Metadata && !col_keys.contains(&path_key(&it.dst)) {
+                        self.preview_rows.push((i, false));
+                    }
                 }
             }
-            for (i, it) in p.items.iter().enumerate() {
-                if it.kind == ItemKind::Metadata && !col_keys.contains(&path_key(&it.dst)) {
-                    self.preview_rows.push((i, false));
-                }
-            }
-            let mut extra_cnt = 0usize;
-            for (i, it) in p.items.iter().enumerate() {
-                if it.kind == ItemKind::Extra && !col_keys.contains(&path_key(&it.dst)) {
-                    self.preview_rows.push((i, false));
-                    extra_cnt += 1;
-                    if extra_cnt >= 200 {
-                        break;
+            if allow_extra {
+                let mut extra_cnt = 0usize;
+                for (i, it) in p.items.iter().enumerate() {
+                    if it.kind == ItemKind::Extra && !col_keys.contains(&path_key(&it.dst)) {
+                        self.preview_rows.push((i, false));
+                        extra_cnt += 1;
+                        if extra_cnt >= 200 {
+                            break;
+                        }
                     }
                 }
             }
@@ -474,8 +591,49 @@ mod gui {
             self.popup_body = body;
         }
 
-        fn ready_count(&self) -> usize {
-            self.plans.iter().filter(|p| p.is_ready()).count()
+        fn checked_ready_count(&self) -> usize {
+            self.plans
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| p.is_ready() && self.plan_checked.get(*i).copied().unwrap_or(false))
+                .count()
+        }
+
+        fn checked_ready_file_count(&self) -> usize {
+            self.plans
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| p.is_ready() && self.plan_checked.get(*i).copied().unwrap_or(false))
+                .map(|(_, p)| p.items.len())
+                .sum()
+        }
+
+        fn is_preview_stale(&self) -> bool {
+            let has_pending = self.plans.iter().any(|p| !p.executed);
+            has_pending
+                && self
+                    .last_scan_cfg
+                    .as_ref()
+                    .is_some_and(|snap| snap != &ScanConfigSnapshot::from_cfg(&self.cfg))
+        }
+
+        fn unmatched_plan_count(&self) -> usize {
+            self.plans
+                .iter()
+                .filter(|p| !p.executed && (p.tmdb_id == 0 || p.status.starts_with("未匹配")))
+                .count()
+        }
+
+        fn issue_plan_count(&self) -> usize {
+            self.plans
+                .iter()
+                .filter(|p| {
+                    !p.collisions.is_empty()
+                        || p.status.starts_with('⚠')
+                        || p.status.starts_with("未匹配")
+                        || p.status.contains("失败")
+                })
+                .count()
         }
 
         fn conflict_plan_count(&self) -> usize {
@@ -572,16 +730,19 @@ mod gui {
             let client = match self.get_or_create_client() {
                 Ok(c) => c,
                 Err(e) => {
-                    self.show_popup("提示", e);
+                    self.show_settings = true;
+                    self.show_popup("请先配置 TMDB Key", e);
                     return;
                 }
             };
 
             self.busy = true;
             self.plans.clear();
+            self.plan_checked.clear();
             self.selected_idx = None;
             self.preview_rows.clear();
             self.status = "正在扫描目录并查询 TMDB...".to_string();
+            let cfg_snapshot = ScanConfigSnapshot::from_cfg(&self.cfg);
 
             let mode = self.cfg.scan_mode;
             let mtype_pref = self.cfg.media_type;
@@ -620,7 +781,11 @@ mod gui {
                         ctx.request_repaint();
                     });
 
-                let _ = tx.send(WorkerMsg::ScanDone { plans, warnings });
+                let _ = tx.send(WorkerMsg::ScanDone {
+                    plans,
+                    warnings,
+                    cfg_snapshot,
+                });
                 ctx.request_repaint();
             });
         }
@@ -822,10 +987,12 @@ mod gui {
 
         fn start_execute(&mut self, ctx: egui::Context) {
             let mut plans_snapshot = self.plans.clone();
+            let checked_snapshot = self.plan_checked.clone();
             let total_files: usize = plans_snapshot
                 .iter()
-                .filter(|p| p.is_ready())
-                .map(|p| p.items.len())
+                .enumerate()
+                .filter(|(i, p)| p.is_ready() && checked_snapshot.get(*i).copied().unwrap_or(false))
+                .map(|(_, p)| p.items.len())
                 .sum();
             if total_files == 0 {
                 return;
@@ -842,8 +1009,8 @@ mod gui {
                 let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
                 let mut removed_dirs: Vec<PathBuf> = Vec::new();
 
-                for p in &mut plans_snapshot {
-                    if !p.is_ready() {
+                for (i, p) in plans_snapshot.iter_mut().enumerate() {
+                    if !p.is_ready() || !checked_snapshot.get(i).copied().unwrap_or(false) {
                         continue;
                     }
                     touched_dirs.insert(p.target_parent_dir.clone());
@@ -1027,12 +1194,19 @@ mod gui {
                             }
                         }
                     }
-                    WorkerMsg::ScanDone { plans, warnings } => {
+                    WorkerMsg::ScanDone {
+                        plans,
+                        warnings,
+                        cfg_snapshot,
+                    } => {
                         self.busy = false;
+                        self.last_scan_cfg = Some(cfg_snapshot);
+                        self.plan_checked = plans.iter().map(|p| p.is_ready()).collect();
                         self.plans = plans;
+                        self.summary_filter = SummaryFilter::All;
                         self.selected_idx = if self.plans.is_empty() { None } else { Some(0) };
                         self.rebuild_preview_cache();
-                        let ready = self.ready_count();
+                        let ready = self.checked_ready_count();
                         self.status = format!("扫描完成 · 共 {} 个条目，{} 个就绪", self.plans.len(), ready);
                         if !warnings.is_empty() {
                             self.show_popup("部分季名/集名获取失败", warnings.into_iter().take(6).collect::<Vec<_>>().join("\n"));
@@ -1062,8 +1236,17 @@ mod gui {
                             let title = plan.display_title.clone();
                             self.plans[idx] = *plan;
                             validate_all_plans(&mut self.plans, true);
+                            for (i, p) in self.plans.iter().enumerate() {
+                                if i < self.plan_checked.len() {
+                                    if !p.is_ready() {
+                                        self.plan_checked[i] = false;
+                                    } else if i == idx {
+                                        self.plan_checked[i] = true;
+                                    }
+                                }
+                            }
                             self.rebuild_preview_cache();
-                            let ready = self.ready_count();
+                            let ready = self.checked_ready_count();
                             self.status = format!("已更新匹配：{} · 当前 {} 个就绪", title, ready);
                         }
                         if let Some(w) = warning {
@@ -1073,6 +1256,11 @@ mod gui {
                     WorkerMsg::ExecDone { plans, moved, errors } => {
                         self.busy = false;
                         self.plans = plans;
+                        for (i, p) in self.plans.iter().enumerate() {
+                            if i < self.plan_checked.len() && p.executed {
+                                self.plan_checked[i] = false;
+                            }
+                        }
                         self.rebuild_preview_cache();
                         self.has_undo_history = load_last_rename_batch(&AppConfig::history_path())
                             .ok()
@@ -1093,6 +1281,8 @@ mod gui {
                     WorkerMsg::UndoDone { moved, errors } => {
                         self.busy = false;
                         self.plans.clear();
+                        self.plan_checked.clear();
+                        self.last_scan_cfg = None;
                         self.selected_idx = None;
                         self.preview_rows.clear();
                         self.has_undo_history = load_last_rename_batch(&AppConfig::history_path())
@@ -1133,31 +1323,46 @@ mod gui {
                 Palette::light()
             };
 
+            // Drag & Drop Folder into Window
+            let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if !self.busy {
+                let dropped_path = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .find_map(|f| f.path.clone())
+                });
+                if let Some(raw_path) = dropped_path {
+                    self.apply_picked_media_dir(&raw_path);
+                    if self.cfg.auto_scan_on_drop && !self.cfg.api_key.trim().is_empty() {
+                        self.start_scan(ctx.clone());
+                    } else {
+                        self.status = format!("已载入目录：{} · 点击「扫描」开始匹配", self.cfg.media_dir);
+                    }
+                }
+            }
+
             // Modern Top Header Bar
             egui::TopBottomPanel::top("modern_header")
                 .frame(
                     egui::Frame::none()
                         .fill(pal.bg_card)
                         .stroke(Stroke::new(1.0_f32, pal.border))
-                        .inner_margin(Margin::symmetric(16.0, 10.0)),
+                        .inner_margin(Margin::symmetric(16.0, 9.0)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(tex) = &self.logo_tex {
-                            ui.image((tex.id(), Vec2::new(28.0, 28.0)));
+                            ui.image((tex.id(), Vec2::new(26.0, 26.0)));
                         }
                         ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("TMDB 影视媒体库智能重命名")
-                                        .size(16.0)
-                                        .strong()
-                                        .color(pal.text_primary),
-                                );
-                                pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), pal.accent, pal.accent_soft);
-                            });
-                        });
+                        ui.label(
+                            RichText::new("TMDB 影视媒体库智能重命名")
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), pal.accent, pal.accent_soft);
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let theme_lbl = if self.cfg.dark_mode { "☀ 浅色" } else { "🌙 深色" };
@@ -1166,11 +1371,24 @@ mod gui {
                                 apply_modern_theme(ctx, self.cfg.dark_mode);
                                 self.cfg.save();
                             }
-                            let toggle_lbl = if self.config_collapsed { "展开配置 ▾" } else { "收起配置 ▴" };
-                            if ui.button(toggle_lbl).clicked() {
-                                self.config_collapsed = !self.config_collapsed;
+                            let key_missing = self.cfg.api_key.trim().is_empty();
+                            let settings_btn = egui::Button::new(RichText::new("⚙ 设置").color(
+                                if key_missing { pal.warning } else { pal.text_primary },
+                            ))
+                            .fill(if key_missing { pal.warning_soft } else { pal.bg_subtle })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if key_missing { pal.warning } else { pal.border },
+                            ));
+                            if ui
+                                .add(settings_btn)
+                                .on_hover_text("配置 TMDB API Key、代理、特典归档规则、自定义特典目录与命名后缀")
+                                .clicked()
+                            {
+                                self.custom_extra_dirs_text = self.cfg.custom_extra_dirs.join(", ");
+                                self.show_settings = true;
                             }
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             if self.busy {
                                 ui.spinner();
                             }
@@ -1181,163 +1399,109 @@ mod gui {
 
             // Central Modern Workspace
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(pal.bg_canvas).inner_margin(Margin::same(14.0)))
+                .frame(egui::Frame::none().fill(pal.bg_canvas).inner_margin(Margin::same(12.0)))
                 .show(ctx, |ui| {
-                    // Collapsible Configuration Card
-                    if !self.config_collapsed {
-                        card_frame(pal).show(ui, |ui| {
-                            // Row 1: Credentials & Proxy
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("TMDB Key").color(pal.text_secondary).size(12.5));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.api_key)
-                                        .password(!self.show_api_key)
-                                        .hint_text("输入 API Key 或 Read Access Token")
-                                        .desired_width(290.0),
-                                );
-                                let eye = if self.show_api_key { "隐藏" } else { "显示" };
-                                if ui.button(eye).clicked() {
-                                    self.show_api_key = !self.show_api_key;
+                    // Compact High-Frequency Bar: Directory + Mode/Type + Active Rule Summary
+                    card_frame(pal).show(ui, |ui| {
+                        // Row 1: Source Directory (with Drag & Drop support)
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("待整理目录").color(pal.text_secondary).size(12.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.media_dir)
+                                    .hint_text("拖入文件夹到窗口，或输入本地 / NAS UNC 路径（如 \\\\NAS\\媒体\\anime）")
+                                    .desired_width((ui.available_width() - 110.0).max(220.0)),
+                            );
+                            if ui.add_enabled(!self.busy, egui::Button::new("选择目录...")).clicked() {
+                                if let Some(p) = rfd::FileDialog::new().set_title("选择待整理文件夹").pick_folder() {
+                                    self.apply_picked_media_dir(&p);
                                 }
-                                if ui.add_enabled(!self.busy, egui::Button::new("测试连接")).clicked() {
-                                    self.start_test_conn(ctx.clone());
-                                }
-                                ui.add_space(12.0);
-                                ui.label(RichText::new("代理").color(pal.text_secondary).size(12.5));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.proxy)
-                                        .hint_text("可选，如 http://127.0.0.1:7890")
-                                        .desired_width(ui.available_width().max(160.0)),
-                                );
-                            });
+                            }
+                        });
 
-                            // Row 2: Source Directory
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("待整理目录").color(pal.text_secondary).size(12.5));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.media_dir)
-                                        .hint_text("选择本地或 NAS 共享目录")
-                                        .desired_width((ui.available_width() - 108.0).max(200.0)),
-                                );
-                                if ui.add_enabled(!self.busy, egui::Button::new("选择目录...")).clicked() {
-                                    if let Some(p) = rfd::FileDialog::new().set_title("选择待整理文件夹").pick_folder() {
-                                        let s = norm_path_str(&p.to_string_lossy());
-                                        self.cfg.media_dir = s.to_string_lossy().to_string();
-                                        if self.cfg.extras_dir.trim().is_empty() {
-                                            if let Some(parent) = s.parent() {
-                                                self.cfg.extras_dir = parent.join("特典归档").to_string_lossy().to_string();
-                                            }
-                                        }
-                                    }
-                                }
-                            });
+                        // Row 2: Mode, Type & Active Settings Summary
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("模式").color(pal.text_secondary).size(12.5));
+                            if segment_btn(ui, self.cfg.scan_mode == ScanMode::Auto, "智能自动", pal) {
+                                self.cfg.scan_mode = ScanMode::Auto;
+                            }
+                            if segment_btn(ui, self.cfg.scan_mode == ScanMode::Batch, "批量目录", pal) {
+                                self.cfg.scan_mode = ScanMode::Batch;
+                            }
+                            if segment_btn(ui, self.cfg.scan_mode == ScanMode::Single, "单部作品", pal) {
+                                self.cfg.scan_mode = ScanMode::Single;
+                            }
 
-                            // Row 3: Extras Archive Directory
-                            ui.horizontal(|ui| {
-                                toggle_pill(ui, &mut self.cfg.archive_extras, "归档非正片特典", pal);
-                                ui.add_enabled(
-                                    self.cfg.archive_extras,
-                                    egui::TextEdit::singleline(&mut self.cfg.extras_dir)
-                                        .hint_text("CDs / PV / NCOP / Scans 归档路径")
-                                        .desired_width((ui.available_width() - 90.0).max(200.0)),
-                                );
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("类型").color(pal.text_secondary).size(12.5));
+                            for (val, lbl) in [
+                                (MediaTypePref::Auto, "自动"),
+                                (MediaTypePref::Tv, "剧集"),
+                                (MediaTypePref::Movie, "电影"),
+                            ] {
+                                if segment_btn(ui, self.cfg.media_type == val, lbl, pal) {
+                                    self.cfg.media_type = val;
+                                }
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut rule_tags: Vec<&str> = Vec::new();
+                                match self.cfg.id_tag_mode {
+                                    TmdbIdTagMode::Emby => rule_tags.push("[tmdbid=]"),
+                                    TmdbIdTagMode::Plex => rule_tags.push("{tmdb-}"),
+                                    TmdbIdTagMode::None => {}
+                                }
+                                if self.cfg.append_season_name {
+                                    rule_tags.push("季名");
+                                }
+                                if self.cfg.append_ep_title {
+                                    rule_tags.push("单集标题");
+                                }
+                                if self.cfg.keep_version_tag {
+                                    rule_tags.push("多版本");
+                                }
+                                if self.cfg.ignore_metadata_files {
+                                    rule_tags.push("保留元数据");
+                                }
+                                if self.cfg.archive_extras {
+                                    rule_tags.push("归档特典");
+                                }
+                                let summary = if rule_tags.is_empty() {
+                                    "当前规则：标准命名（点击「⚙ 设置」调整）".to_string()
+                                } else {
+                                    format!("规则：{}", rule_tags.join(" · "))
+                                };
                                 if ui
-                                    .add_enabled(!self.busy && self.cfg.archive_extras, egui::Button::new("选择..."))
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(summary).size(11.5).color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_subtle)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .rounding(Rounding::same(99.0)),
+                                    )
+                                    .on_hover_text("点击打开「⚙ 设置」配置 API Key、代理、特典目录与命名规则")
                                     .clicked()
                                 {
-                                    if let Some(p) = rfd::FileDialog::new().set_title("选择特典归档目录").pick_folder() {
-                                        self.cfg.extras_dir =
-                                            norm_path_str(&p.to_string_lossy()).to_string_lossy().to_string();
-                                    }
+                                    self.custom_extra_dirs_text = self.cfg.custom_extra_dirs.join(", ");
+                                    self.show_settings = true;
                                 }
-                            });
-
-                            // Row 4: Segmented Mode/Type + Naming Pills
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("模式").color(pal.text_secondary).size(12.5));
-                                if segment_btn(ui, self.cfg.scan_mode == ScanMode::Auto, "智能自动", pal) {
-                                    self.cfg.scan_mode = ScanMode::Auto;
-                                }
-                                if segment_btn(ui, self.cfg.scan_mode == ScanMode::Batch, "批量目录", pal) {
-                                    self.cfg.scan_mode = ScanMode::Batch;
-                                }
-                                if segment_btn(ui, self.cfg.scan_mode == ScanMode::Single, "单部作品", pal) {
-                                    self.cfg.scan_mode = ScanMode::Single;
-                                }
-
-                                ui.add_space(10.0);
-                                ui.label(RichText::new("类型").color(pal.text_secondary).size(12.5));
-                                for (val, lbl) in [
-                                    (MediaTypePref::Auto, "自动"),
-                                    (MediaTypePref::Tv, "剧集"),
-                                    (MediaTypePref::Movie, "电影"),
-                                ] {
-                                    if segment_btn(ui, self.cfg.media_type == val, lbl, pal) {
-                                        self.cfg.media_type = val;
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                toggle_pill(
-                                    ui,
-                                    &mut self.cfg.append_season_name,
-                                    "Season 后追加季名",
-                                    pal,
-                                )
-                                .on_hover_text(
-                                    "提示：飞牛影视 / Kodi / Emby 兼容良好；Plex 及部分版本 Jellyfin 严格依赖纯 Season 01 目录名，开启前请按媒体库类型权衡。",
-                                );
-                                toggle_pill(
-                                    ui,
-                                    &mut self.cfg.append_ep_title,
-                                    "SxxExx 后追加单集标题",
-                                    pal,
-                                );
-                            });
-
-                            // Row 5: Media Center Tags & Multi-Version Preservation
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("目录 ID 标签").color(pal.text_secondary).size(12.5));
-                                for (val, lbl, tip) in [
-                                    (TmdbIdTagMode::None, "无", "主目录名仅保留「剧名 (年份)」"),
-                                    (TmdbIdTagMode::Emby, "[tmdbid=]", "主目录追加 [tmdbid=12345]（Emby / Jellyfin / 飞牛推荐，防止二次误刮削）"),
-                                    (TmdbIdTagMode::Plex, "{tmdb-}", "主目录追加 {tmdb-12345}（Plex 官方精确匹配语法）"),
-                                ] {
-                                    if segment_btn_resp(ui, self.cfg.id_tag_mode == val, lbl, pal)
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
-                                        self.cfg.id_tag_mode = val;
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                toggle_pill(
-                                    ui,
-                                    &mut self.cfg.keep_version_tag,
-                                    "保留多版本后缀",
-                                    pal,
-                                )
-                                .on_hover_text(
-                                    "同一集或同一部电影存在 2 个及以上视频版本（如 1080p 与 2160p HDR）时保留「 - 版本标签」共存；单版本作品会自动省略后缀，确保无版本外挂字幕正常匹配。",
-                                );
-                                toggle_pill(
-                                    ui,
-                                    &mut self.cfg.ignore_metadata_files,
-                                    "保留已有元数据 (.nfo/海报)",
-                                    pal,
-                                )
-                                .on_hover_text(
-                                    "开启后保留 .nfo / 本地海报图片（如 poster.jpg、tvshow.nfo），不会被当作非正片特典移走；目录原地不动时跳过，跨目录改名时随作品迁入新主目录（Scans/CDs 内图集仍归入特典）。",
-                                );
                             });
                         });
-                        ui.add_space(8.0);
-                    }
+                    });
+
+                    ui.add_space(6.0);
+
+                    let preview_stale = self.is_preview_stale();
 
                     // Action Toolbar + KPI Summary
                     ui.horizontal(|ui| {
-                        if primary_btn(ui, !self.busy, "扫描并匹配 TMDB（预览）", pal.accent) {
+                        let scan_lbl = if preview_stale {
+                            "⚠ 配置已更改 · 重新生成预览"
+                        } else {
+                            "扫描并匹配 TMDB（预览）"
+                        };
+                        let scan_bg = if preview_stale { pal.warning } else { pal.accent };
+                        if primary_btn(ui, !self.busy, scan_lbl, scan_bg) {
                             self.start_scan(ctx.clone());
                         }
                         let can_edit = !self.busy && self.selected_idx.is_some();
@@ -1378,8 +1542,8 @@ mod gui {
                         }
 
                         if !self.plans.is_empty() {
-                            ui.add_space(8.0);
-                            let ready = self.ready_count();
+                            ui.add_space(6.0);
+                            let checked_ready = self.checked_ready_count();
                             let conf_cnt = self.conflict_plan_count();
                             let total_files: usize = self.plans.iter().map(|p| p.items.len()).sum();
                             pill_badge(
@@ -1388,20 +1552,44 @@ mod gui {
                                 pal.text_secondary,
                                 pal.bg_subtle,
                             );
-                            pill_badge(ui, &format!("就绪 {}", ready), pal.success, pal.success_soft);
+                            pill_badge(
+                                ui,
+                                &format!("已选就绪 {}", checked_ready),
+                                pal.success,
+                                pal.success_soft,
+                            );
                             if conf_cnt > 0 {
                                 pill_badge(ui, &format!("冲突 {}", conf_cnt), pal.danger, pal.danger_soft);
                             }
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ready = self.ready_count();
-                            let exec_lbl = if ready > 0 {
-                                format!("执行重命名 ({})", ready)
+                            let checked_ready = self.checked_ready_count();
+                            let exec_lbl = if checked_ready > 0 {
+                                format!("执行重命名 ({})", checked_ready)
                             } else {
                                 "执行重命名".to_string()
                             };
-                            if primary_btn(ui, !self.busy && ready > 0, &exec_lbl, pal.success) {
+                            let exec_enabled = !self.busy && checked_ready > 0 && !preview_stale;
+                            let fill = if exec_enabled {
+                                pal.success
+                            } else {
+                                Color32::from_rgba_unmultiplied(pal.success.r(), pal.success.g(), pal.success.b(), 80)
+                            };
+                            let exec_btn = egui::Button::new(
+                                RichText::new(&exec_lbl).color(Color32::WHITE).strong().size(13.0),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(0.0, 30.0));
+                            let mut exec_resp = ui.add_enabled(exec_enabled, exec_btn);
+                            if preview_stale {
+                                exec_resp = exec_resp.on_hover_text(
+                                    "目录或命名配置已修改，请先点击左侧「重新生成预览」确认最新路径后再执行。",
+                                );
+                            }
+                            if exec_resp.clicked() {
                                 self.confirm_exec = true;
                             }
                             if ui
@@ -1417,92 +1605,271 @@ mod gui {
                         });
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    // Split Data Tables
+                    // Filtered Summary Indices
+                    let vis_indices: Vec<usize> = self
+                        .plans
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| match self.summary_filter {
+                            SummaryFilter::All => true,
+                            SummaryFilter::Issues => {
+                                !p.collisions.is_empty()
+                                    || p.status.starts_with('⚠')
+                                    || p.status.starts_with("未匹配")
+                                    || p.status.contains("失败")
+                            }
+                            SummaryFilter::Unmatched => {
+                                !p.executed && (p.tmdb_id == 0 || p.status.starts_with("未匹配"))
+                            }
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+
+                    // Dynamic Top/Bottom Split Height + Draggable Splitter
                     let avail_h = ui.available_height();
-                    let top_h = (avail_h * 0.44).max(165.0);
+                    let auto_top_h = if vis_indices.is_empty() || self.plans.is_empty() {
+                        120.0_f32
+                    } else {
+                        (28.0 * (vis_indices.len() as f32) + 84.0)
+                            .clamp(120.0, (avail_h * 0.48).max(165.0))
+                    };
+                    let top_h = self
+                        .top_pane_ratio
+                        .map(|r| (avail_h * r).clamp(115.0, (avail_h - 170.0).max(125.0)))
+                        .unwrap_or(auto_top_h);
 
                     // Top Card: Folder Matches
                     card_frame(pal).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("识别结果汇总").strong().size(13.5).color(pal.text_primary));
                             ui.label(
-                                RichText::new("双击任意行可手动重搜 / 指定 TMDB 条目")
+                                RichText::new("双击手动修正 · 右键打开目录")
                                     .size(12.0)
                                     .color(pal.text_secondary),
                             );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let unm_cnt = self.unmatched_plan_count();
+                                let iss_cnt = self.issue_plan_count();
+                                if segment_btn(
+                                    ui,
+                                    self.summary_filter == SummaryFilter::Unmatched,
+                                    &format!("未匹配 ({})", unm_cnt),
+                                    pal,
+                                ) {
+                                    self.summary_filter = SummaryFilter::Unmatched;
+                                }
+                                if segment_btn(
+                                    ui,
+                                    self.summary_filter == SummaryFilter::Issues,
+                                    &format!("仅异常与冲突 ({})", iss_cnt),
+                                    pal,
+                                ) {
+                                    self.summary_filter = SummaryFilter::Issues;
+                                }
+                                if segment_btn(
+                                    ui,
+                                    self.summary_filter == SummaryFilter::All,
+                                    &format!("全部 ({})", self.plans.len()),
+                                    pal,
+                                ) {
+                                    self.summary_filter = SummaryFilter::All;
+                                }
+                            });
                         });
                         ui.add_space(4.0);
                         let prev_selected = self.selected_idx;
                         let mut double_clicked: Option<usize> = None;
 
-                        ui.push_id("folders_table", |ui| {
-                            TableBuilder::new(ui)
-                                .striped(true)
-                                .resizable(true)
-                                .max_scroll_height(top_h - 46.0)
-                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                                .column(Column::initial(220.0).at_least(120.0))
-                                .column(Column::initial(220.0).at_least(120.0))
-                                .column(Column::initial(180.0).at_least(100.0))
-                                .column(Column::initial(56.0))
-                                .column(Column::initial(78.0))
-                                .column(Column::initial(95.0))
-                                .column(Column::remainder().at_least(145.0))
-                                .sense(egui::Sense::click())
-                                .header(26.0, |mut header| {
-                                    for h in ["原文件夹名", "重命名后主目录", "内部季目录", "类型", "TMDB ID", "正片 / 特典", "状态"] {
+                        ui.allocate_ui(Vec2::new(ui.available_width(), (top_h - 46.0).max(60.0)), |ui| {
+                            ui.push_id("folders_table", |ui| {
+                                TableBuilder::new(ui)
+                                    .striped(true)
+                                    .resizable(true)
+                                    .max_scroll_height((top_h - 50.0).max(56.0))
+                                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                                    .column(Column::exact(28.0))
+                                    .column(Column::initial(200.0).at_least(110.0))
+                                    .column(Column::initial(210.0).at_least(110.0))
+                                    .column(Column::initial(155.0).at_least(90.0))
+                                    .column(Column::initial(54.0))
+                                    .column(Column::initial(84.0))
+                                    .column(Column::initial(88.0))
+                                    .column(Column::remainder().at_least(130.0))
+                                    .sense(egui::Sense::click())
+                                    .header(26.0, |mut header| {
                                         header.col(|ui| {
-                                            ui.label(RichText::new(h).strong().size(12.0).color(pal.text_secondary));
+                                            let all_ready = self.plans.iter().filter(|p| p.is_ready()).count();
+                                            let chk_ready = self.checked_ready_count();
+                                            let mut all_chk = all_ready > 0 && chk_ready == all_ready;
+                                            if ui
+                                                .add_enabled(
+                                                    all_ready > 0,
+                                                    egui::Checkbox::without_text(&mut all_chk),
+                                                )
+                                                .on_hover_text("全选 / 取消勾选所有就绪条目")
+                                                .changed()
+                                            {
+                                                for (i, p) in self.plans.iter().enumerate() {
+                                                    if i < self.plan_checked.len() {
+                                                        self.plan_checked[i] = p.is_ready() && all_chk;
+                                                    }
+                                                }
+                                            }
                                         });
-                                    }
-                                })
-                                .body(|mut body| {
-                                    for (idx, p) in self.plans.iter().enumerate() {
-                                        let is_sel = self.selected_idx == Some(idx);
-                                        let is_conf = !p.collisions.is_empty();
-                                        let (m_cnt, e_cnt) = p.counts();
-                                        let seasons = p.seasons_display();
-                                        let row_fg = if is_conf { pal.danger } else { pal.text_primary };
-
-                                        body.row(28.0, |mut row| {
-                                            row.set_selected(is_sel);
-                                            row.col(|ui| { ui.colored_label(row_fg, &p.folder_name); });
-                                            row.col(|ui| { ui.colored_label(row_fg, &p.display_title); });
-                                            row.col(|ui| { ui.colored_label(pal.text_secondary, &seasons); });
-                                            row.col(|ui| {
-                                                let lbl = if p.media_type == "movie" { "电影" } else { "剧集" };
-                                                pill_badge(ui, lbl, pal.accent, pal.accent_soft);
-                                            });
-                                            row.col(|ui| {
-                                                ui.colored_label(
-                                                    pal.text_secondary,
-                                                    if p.tmdb_id != 0 { p.tmdb_id.to_string() } else { "-".to_string() },
+                                        for h in [
+                                            "原文件夹名",
+                                            "重命名后主目录",
+                                            "内部季目录",
+                                            "类型",
+                                            "TMDB ID",
+                                            "正片 / 特典",
+                                            "状态",
+                                        ] {
+                                            header.col(|ui| {
+                                                ui.label(
+                                                    RichText::new(h).strong().size(12.0).color(pal.text_secondary),
                                                 );
                                             });
-                                            row.col(|ui| { ui.colored_label(row_fg, format!("{} / {}", m_cnt, e_cnt)); });
-                                            row.col(|ui| {
-                                                let (fg, bg) = if is_conf || p.status.starts_with("请求") || p.status.contains("失败") {
-                                                    (pal.danger, pal.danger_soft)
-                                                } else if p.status.starts_with("未匹配") || p.status.starts_with('⚠') {
-                                                    (pal.warning, pal.warning_soft)
-                                                } else {
-                                                    (pal.success, pal.success_soft)
-                                                };
-                                                pill_badge(ui, &p.status, fg, bg);
+                                        }
+                                    })
+                                    .body(|mut body| {
+                                        for &idx in &vis_indices {
+                                            let p = &self.plans[idx];
+                                            let is_sel = self.selected_idx == Some(idx);
+                                            let is_conf = !p.collisions.is_empty();
+                                            let ready = p.is_ready();
+                                            let (m_cnt, e_cnt) = p.counts();
+                                            let seasons = p.seasons_display();
+                                            let row_fg = if is_conf { pal.danger } else { pal.text_primary };
+                                            let src_full = p.src_dir.to_string_lossy().to_string();
+                                            let dst_full = p
+                                                .target_parent_dir
+                                                .join(&p.display_title)
+                                                .to_string_lossy()
+                                                .to_string();
+
+                                            body.row(28.0, |mut row| {
+                                                row.set_selected(is_sel);
+                                                row.col(|ui| {
+                                                    if idx < self.plan_checked.len() {
+                                                        let mut chk = self.plan_checked[idx] && ready;
+                                                        let tip = if ready {
+                                                            "取消勾选可在本次执行时暂时跳过此条目"
+                                                        } else {
+                                                            "需先解决冲突或完成匹配后才可执行"
+                                                        };
+                                                        if ui
+                                                            .add_enabled(
+                                                                ready,
+                                                                egui::Checkbox::without_text(&mut chk),
+                                                            )
+                                                            .on_hover_text(tip)
+                                                            .changed()
+                                                        {
+                                                            self.plan_checked[idx] = chk;
+                                                        }
+                                                    }
+                                                });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&p.folder_name).color(row_fg),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&src_full);
+                                                });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&p.display_title).color(row_fg),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&dst_full);
+                                                });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&seasons).color(pal.text_secondary),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&seasons);
+                                                });
+                                                row.col(|ui| {
+                                                    let lbl = if p.media_type == "movie" {
+                                                        "电影"
+                                                    } else {
+                                                        "剧集"
+                                                    };
+                                                    pill_badge(ui, lbl, pal.accent, pal.accent_soft);
+                                                });
+                                                row.col(|ui| {
+                                                    if p.tmdb_id != 0 {
+                                                        let url = format!(
+                                                            "https://www.themoviedb.org/{}/{}",
+                                                            p.media_type, p.tmdb_id
+                                                        );
+                                                        ui.hyperlink_to(
+                                                            RichText::new(p.tmdb_id.to_string()).color(pal.accent),
+                                                            url,
+                                                        )
+                                                        .on_hover_text("在浏览器中打开 TMDB 页面核对");
+                                                    } else {
+                                                        ui.colored_label(pal.text_secondary, "-");
+                                                    }
+                                                });
+                                                row.col(|ui| {
+                                                    ui.colored_label(row_fg, format!("{} / {}", m_cnt, e_cnt));
+                                                });
+                                                row.col(|ui| {
+                                                    let (fg, bg) = if is_conf
+                                                        || p.status.starts_with("请求")
+                                                        || p.status.contains("失败")
+                                                    {
+                                                        (pal.danger, pal.danger_soft)
+                                                    } else if p.status.starts_with("未匹配")
+                                                        || p.status.starts_with('⚠')
+                                                    {
+                                                        (pal.warning, pal.warning_soft)
+                                                    } else {
+                                                        (pal.success, pal.success_soft)
+                                                    };
+                                                    pill_badge(ui, &p.status, fg, bg);
+                                                });
+                                                let resp = row.response();
+                                                if resp.clicked() && self.selected_idx != Some(idx) {
+                                                    self.selected_idx = Some(idx);
+                                                }
+                                                if resp.double_clicked() {
+                                                    self.selected_idx = Some(idx);
+                                                    double_clicked = Some(idx);
+                                                }
+                                                let src_dir_clone = p.src_dir.clone();
+                                                let target_parent_clone = p.target_parent_dir.clone();
+                                                resp.context_menu(|ui| {
+                                                    if ui.button("手动修正匹配 / 指定 Season").clicked() {
+                                                        self.selected_idx = Some(idx);
+                                                        double_clicked = Some(idx);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("在资源管理器中打开源目录").clicked() {
+                                                        open_path_in_explorer(&src_dir_clone);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("在资源管理器中打开上级输出目录").clicked() {
+                                                        open_path_in_explorer(&target_parent_clone);
+                                                        ui.close_menu();
+                                                    }
+                                                });
                                             });
-                                            let resp = row.response();
-                                            if resp.clicked() && self.selected_idx != Some(idx) {
-                                                self.selected_idx = Some(idx);
-                                            }
-                                            if resp.double_clicked() {
-                                                self.selected_idx = Some(idx);
-                                                double_clicked = Some(idx);
-                                            }
-                                        });
-                                    }
-                                });
+                                        }
+                                    });
+                            });
                         });
 
                         // Track selection change cleanly without borrow conflict inside closure
@@ -1517,20 +1884,82 @@ mod gui {
                         }
                     });
 
-                    ui.add_space(8.0);
+                    // Draggable Horizontal Splitter Bar
+                    let (sep_rect, sep_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 8.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if sep_resp.hovered() || sep_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    let sep_col = if sep_resp.hovered() || sep_resp.dragged() {
+                        pal.accent
+                    } else {
+                        pal.border
+                    };
+                    let y_mid = sep_rect.center().y;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_rect.left() + 8.0, y_mid),
+                            egui::pos2(sep_rect.right() - 8.0, y_mid),
+                        ],
+                        Stroke::new(if sep_resp.hovered() || sep_resp.dragged() { 2.0_f32 } else { 1.0_f32 }, sep_col),
+                    );
+                    if sep_resp.dragged() {
+                        let new_h = (top_h + sep_resp.drag_delta().y)
+                            .clamp(115.0, (avail_h - 170.0).max(125.0));
+                        self.top_pane_ratio = Some(new_h / avail_h.max(1.0));
+                    }
+                    if sep_resp.double_clicked() {
+                        self.top_pane_ratio = None;
+                    }
+                    sep_resp.on_hover_text("上下拖拽调整两表高度比例；双击恢复智能高度");
 
                     // Bottom Card: File-Level Preview
                     card_frame(pal).show(ui, |ui| {
+                        let mut filter_changed = false;
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("文件级重命名预览").strong().size(13.5).color(pal.text_primary));
                             ui.label(
-                                RichText::new("改名前 → 改名后 · 冲突项自动置顶标红")
+                                RichText::new("悬停显示完整路径 · 右键可在资源管理器打开")
                                     .size(12.0)
                                     .color(pal.text_secondary),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if segment_btn(
+                                    ui,
+                                    self.preview_filter == PreviewFilter::ExtraOnly,
+                                    "仅特典",
+                                    pal,
+                                ) {
+                                    self.preview_filter = PreviewFilter::ExtraOnly;
+                                    filter_changed = true;
+                                }
+                                if segment_btn(
+                                    ui,
+                                    self.preview_filter == PreviewFilter::MainOnly,
+                                    "仅正片",
+                                    pal,
+                                ) {
+                                    self.preview_filter = PreviewFilter::MainOnly;
+                                    filter_changed = true;
+                                }
+                                if segment_btn(
+                                    ui,
+                                    self.preview_filter == PreviewFilter::All,
+                                    "全部",
+                                    pal,
+                                ) {
+                                    self.preview_filter = PreviewFilter::All;
+                                    filter_changed = true;
+                                }
+                            });
                         });
+                        if filter_changed {
+                            self.rebuild_preview_cache();
+                        }
                         ui.add_space(4.0);
-                        let rem_h = (ui.available_height() - 8.0).max(120.0);
+                        let rem_h = (ui.available_height() - 6.0).max(120.0);
 
                         if let Some(idx) = self.selected_idx {
                             if let Some(p) = self.plans.get(idx) {
@@ -1545,6 +1974,7 @@ mod gui {
                                         .column(Column::initial(92.0))
                                         .column(Column::initial(470.0).at_least(180.0))
                                         .column(Column::remainder().at_least(180.0))
+                                        .sense(egui::Sense::click())
                                         .header(26.0, |mut header| {
                                             for h in ["分类", "改名前路径", "改名后路径"] {
                                                 header.col(|ui| {
@@ -1569,6 +1999,8 @@ mod gui {
                                                 } else {
                                                     it.dst.to_string_lossy().to_string()
                                                 };
+                                                let full_src = it.src.to_string_lossy().to_string();
+                                                let full_dst = it.dst.to_string_lossy().to_string();
                                                 let fg = if is_conf { pal.danger } else { pal.text_primary };
                                                 row.col(|ui| {
                                                     if is_conf {
@@ -1581,8 +2013,38 @@ mod gui {
                                                         pill_badge(ui, "特典归档", pal.text_secondary, pal.bg_subtle);
                                                     }
                                                 });
-                                                row.col(|ui| { ui.colored_label(fg, rel_src); });
-                                                row.col(|ui| { ui.colored_label(fg, rel_dst); });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(RichText::new(&rel_src).color(fg)).truncate(),
+                                                    )
+                                                    .on_hover_text(&full_src);
+                                                });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(RichText::new(&rel_dst).color(fg)).truncate(),
+                                                    )
+                                                    .on_hover_text(&full_dst);
+                                                });
+                                                let src_clone = it.src.clone();
+                                                let dst_clone = it.dst.clone();
+                                                row.response().context_menu(|ui| {
+                                                    if ui.button("在资源管理器中打开源目录").clicked() {
+                                                        open_path_in_explorer(&src_clone);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("在资源管理器中打开目标位置").clicked() {
+                                                        open_path_in_explorer(&dst_clone);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("复制源路径").clicked() {
+                                                        ctx.copy_text(full_src.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("复制目标路径").clicked() {
+                                                        ctx.copy_text(full_dst.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                });
                                             });
                                         });
                                 });
@@ -1591,7 +2053,7 @@ mod gui {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("暂无预览内容 · 请点击「扫描并匹配 TMDB」开始")
+                                    RichText::new("暂无预览内容 · 拖入或选择待整理目录后点击「扫描并匹配 TMDB」")
                                         .size(13.0)
                                         .color(pal.text_secondary),
                                 );
@@ -1599,6 +2061,177 @@ mod gui {
                         }
                     });
                 });
+
+            // Drag & Drop Overlay Hint
+            if hovering_files && !self.busy {
+                egui::Area::new(egui::Id::new("dnd_overlay"))
+                    .fixed_pos(egui::pos2(0.0, 0.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        let rect = ctx.screen_rect();
+                        ui.painter().rect_filled(
+                            rect,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(14, 165, 233, 28),
+                        );
+                        ui.painter().rect_stroke(
+                            rect.shrink(12.0),
+                            Rounding::same(14.0),
+                            Stroke::new(2.5_f32, pal.accent),
+                        );
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                pill_badge(
+                                    ui,
+                                    "松开鼠标即可填入待整理目录",
+                                    Color32::WHITE,
+                                    pal.accent,
+                                );
+                            });
+                        });
+                    });
+            }
+
+            // Settings Modal
+            if self.show_settings {
+                let mut close_settings = false;
+                let mut test_conn_clicked = false;
+                egui::Window::new("⚙ 全局设置")
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(640.0)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("TMDB 鉴权与网络").strong().size(13.0).color(pal.text_primary));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("TMDB Key").color(pal.text_secondary).size(12.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.api_key)
+                                    .password(!self.show_api_key)
+                                    .hint_text("输入 API Key (v3) 或 Read Access Token (Bearer v4)")
+                                    .desired_width(340.0),
+                            );
+                            let eye = if self.show_api_key { "隐藏" } else { "显示" };
+                            if ui.button(eye).clicked() {
+                                self.show_api_key = !self.show_api_key;
+                            }
+                            if ui.add_enabled(!self.busy, egui::Button::new("测试连接")).clicked() {
+                                test_conn_clicked = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("网络代理").color(pal.text_secondary).size(12.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.proxy)
+                                    .hint_text("可选，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+                                    .desired_width(ui.available_width().max(260.0)),
+                            );
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        ui.label(RichText::new("特典归档与自定义目录").strong().size(13.0).color(pal.text_primary));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            toggle_pill(ui, &mut self.cfg.archive_extras, "归档非正片特典", pal);
+                            ui.add_enabled(
+                                self.cfg.archive_extras,
+                                egui::TextEdit::singleline(&mut self.cfg.extras_dir)
+                                    .hint_text("CDs / PV / NCOP / Scans 归档路径")
+                                    .desired_width((ui.available_width() - 88.0).max(200.0)),
+                            );
+                            if ui
+                                .add_enabled(!self.busy && self.cfg.archive_extras, egui::Button::new("选择..."))
+                                .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new().set_title("选择特典归档目录").pick_folder() {
+                                    self.cfg.extras_dir =
+                                        norm_path_str(&p.to_string_lossy()).to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("自定义特典目录名").color(pal.text_secondary).size(12.5))
+                                .on_hover_text("逗号或换行分隔，识别为非正片特典文件夹（例如：SPs, Menus, 映像特典）");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.custom_extra_dirs_text)
+                                        .hint_text("逗号分隔额外特典文件夹名，如: SPs, 映像特典, Menus")
+                                        .desired_width(ui.available_width().max(260.0)),
+                                )
+                                .changed()
+                            {
+                                self.cfg.custom_extra_dirs = parse_custom_extra_dirs(&self.custom_extra_dirs_text);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        ui.label(RichText::new("命名规范与元数据规则").strong().size(13.0).color(pal.text_primary));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            toggle_pill(ui, &mut self.cfg.append_season_name, "Season 后追加季名", pal)
+                                .on_hover_text(
+                                    "提示：飞牛影视 / Kodi / Emby 兼容良好；Plex 及部分版本 Jellyfin 严格依赖纯 Season 01 目录名，开启前请按媒体库类型权衡。",
+                                );
+                            toggle_pill(ui, &mut self.cfg.append_ep_title, "SxxExx 后追加单集标题", pal);
+                            toggle_pill(ui, &mut self.cfg.keep_version_tag, "保留多版本后缀", pal)
+                                .on_hover_text(
+                                    "同一集或同一部电影存在 2 个及以上视频版本（如 1080p 与 2160p HDR）时保留「 - 版本标签」共存；单版本作品会自动省略后缀，确保无版本外挂字幕正常匹配。",
+                                );
+                            toggle_pill(ui, &mut self.cfg.ignore_metadata_files, "保留已有元数据 (.nfo/海报)", pal)
+                                .on_hover_text(
+                                    "开启后保留 .nfo / 本地海报图片（如 poster.jpg、tvshow.nfo），不会被当作非正片特典移走；目录原地不动时跳过，跨目录改名时随作品迁入新主目录（Scans/CDs 内图集仍归入特典）。",
+                                );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("目录 ID 标签").color(pal.text_secondary).size(12.5));
+                            for (val, lbl, tip) in [
+                                (TmdbIdTagMode::None, "无", "主目录名仅保留「剧名 (年份)」"),
+                                (TmdbIdTagMode::Emby, "[tmdbid=]", "主目录追加 [tmdbid=12345]（Emby / Jellyfin / 飞牛推荐，防止二次误刮削）"),
+                                (TmdbIdTagMode::Plex, "{tmdb-}", "主目录追加 {tmdb-12345}（Plex 官方精确匹配语法）"),
+                            ] {
+                                if segment_btn_resp(ui, self.cfg.id_tag_mode == val, lbl, pal)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.cfg.id_tag_mode = val;
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            toggle_pill(ui, &mut self.cfg.auto_scan_on_drop, "拖入文件夹后自动开始扫描", pal)
+                                .on_hover_text("开启后，将文件夹拖进窗口时自动开始扫描并匹配 TMDB（需已配置 TMDB Key）");
+                        });
+
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_btn(ui, true, "保存并关闭", pal.accent) {
+                                close_settings = true;
+                            }
+                        });
+                    });
+                if test_conn_clicked {
+                    self.cfg.custom_extra_dirs = parse_custom_extra_dirs(&self.custom_extra_dirs_text);
+                    self.start_test_conn(ctx.clone());
+                }
+                if close_settings {
+                    self.cfg.custom_extra_dirs = parse_custom_extra_dirs(&self.custom_extra_dirs_text);
+                    self.cfg.save();
+                    self.show_settings = false;
+                }
+            }
 
             // Conflict Detail Modal
             let mut close_conflict = false;
@@ -1827,13 +2460,8 @@ mod gui {
 
             // Confirm Execution Modal
             if self.confirm_exec {
-                let ready_plans = self.ready_count();
-                let total_files: usize = self
-                    .plans
-                    .iter()
-                    .filter(|p| p.is_ready())
-                    .map(|p| p.items.len())
-                    .sum();
+                let ready_plans = self.checked_ready_count();
+                let total_files = self.checked_ready_file_count();
                 let mut do_exec = false;
                 let mut cancel = false;
                 egui::Window::new("确认执行重命名")

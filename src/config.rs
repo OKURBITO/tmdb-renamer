@@ -57,6 +57,7 @@ pub struct AppConfig {
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
     pub ignore_metadata_files: bool,
+    pub auto_scan_on_drop: bool,
     pub dark_mode: bool,
     pub custom_extra_dirs: Vec<String>,
 }
@@ -76,6 +77,7 @@ impl Default for AppConfig {
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
             ignore_metadata_files: false,
+            auto_scan_on_drop: false,
             dark_mode: true,
             custom_extra_dirs: Vec::new(),
         }

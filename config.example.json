@@ -11,6 +11,7 @@
   "id_tag_mode": "none",
   "keep_version_tag": false,
   "ignore_metadata_files": false,
+  "auto_scan_on_drop": false,
   "dark_mode": true,
   "custom_extra_dirs": []
 }

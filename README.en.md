@@ -33,11 +33,12 @@ Ships as a single lightweight executable with zero runtime dependencies, dark/li
 - **Extras & Bonus Archiving**
   - Automatically isolates bonus directories (`CDs`, `Scans`, `Fonts`, `NCOP&NCED`, `PV`, `menu`, `SPs`, `特典映像`, etc., plus user-defined `custom_extra_dirs` in [`config.json`](config.example.json)) into a dedicated archive path to prevent scraper pollution.
   - Optional **Keep Existing Metadata (.nfo / posters)** toggle prevents `.nfo` and local poster/backdrop images (`.jpg`, `.png`, `.webp`, `.tbn`) from being archived into extras—leaving in-place files untouched or migrating them cleanly alongside renamed show folders.
-- **Interactive Preview & Safe Execution**
-  - **Auto / Batch / Single Scan Modes**: The new **Auto** mode detects whether a folder holds a single series, multi-work subfolders, or mixed loose files (grouping loose movies/specials by title and matching each TMDB entry independently). Also handles split-cour folders folded into a single TMDB season and TV-to-Specials overflow.
+- **Interactive Preview & Power-User Workflow**
+  - **Auto / Batch / Single Scan Modes**: **Auto** mode detects single series, multi-work subfolders, or mixed loose files (grouping loose movies/specials by title and matching each TMDB entry independently), plus split-cour merging and TV-to-Specials overflow.
+  - **Streamlined Main View + Settings Modal**: Moves API credentials, proxy, extras path, visual `custom_extra_dirs` editor, and naming toggles into a dedicated **⚙ Settings** modal; supports **Drag & Drop folder loading** (with optional auto-scan), a **draggable split-pane divider** with auto-fit height, quick **table filters**, full-path tooltips, and right-click **Open in Explorer**.
+  - **Selective Batch Execution & Guardrails**: Per-row checkboxes to skip specific shows, clickable **TMDB ID** hyperlinks for instant web verification, and automatic stale-preview protection whenever config options change after a scan.
   - **Manual Match & Per-Folder Season Override**: Double-click any row (or click **Manual Match**) to re-search TMDB or force a target season (`S00`–`S99`), including individual season overrides per merged subfolder.
-  - **Global Collision Detection**: Checks cross-folder and existing-disk conflicts before renaming, pins conflicting rows to the top in red, and offers a copyable conflict details dialog.
-  - **Safe File Moves & One-Click Undo**: Performs two-step case-only renames on Windows, cross-device move fallback, automatic empty source directory pruning, and one-click **Undo Last Rename** rollback backed by the operation history log.
+  - **Global Collision Detection & One-Click Undo**: Checks cross-folder and existing-disk conflicts before renaming, supports two-step Windows case-only renames, cross-device fallback, empty folder pruning, and **Undo Last Rename** rollback.
 
 ---
 
@@ -49,11 +50,11 @@ Download **`tmdb_renamer.exe`** from [GitHub Releases](https://github.com/OKURBI
 
 ### Usage
 
-1. Enter your **TMDB API Key** or **Read Access Token** (and optional proxy such as `http://127.0.0.1:7890`), then click **Test Connection**.
-2. Choose the source media directory (supports local drives and Windows UNC NAS shares) and optionally configure the extras archive directory.
-3. Select **Batch** or **Single** mode, media type (**Auto** / **TV** / **Movie**), and optional Season/Episode title toggles.
-4. Click **Scan & Match TMDB (Preview)**, double-click any entry to manually adjust matches or force a season if needed, and verify 0 conflicts.
-5. Click **Execute Rename** to apply the changes.
+1. Click **⚙ Settings** to enter your **TMDB API Key** or **Read Access Token** (plus optional proxy, extras archive path, `custom_extra_dirs`, and naming rules), then click **Test Connection**.
+2. **Drag & drop a folder** into the window (or click **Browse...**, supporting local drives and Windows UNC NAS shares).
+3. Choose the scan mode (**Auto** / **Batch** / **Single**) and media type, then click **Scan & Match TMDB (Preview)**.
+4. Review results using filter pills or clickable **TMDB ID** links, double-click any row to adjust matches/seasons, and uncheck any shows you want to skip for now.
+5. Verify checked ready items have 0 conflicts and click **Execute Rename**.
 
 > Settings are persisted to `config.json` next to the executable (see [`config.example.json`](config.example.json)). Never commit `config.json` with personal credentials; it is already excluded by [`.gitignore`](.gitignore).
 
