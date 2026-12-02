@@ -89,6 +89,38 @@ fn test_clean_query_name_cases() {
 
     let (q_gq, _, _) = clean_query_name("怪奇物语 第1-4季 4K 杜比视界 中英双字");
     assert_eq!(q_gq, "怪奇物语");
+
+    // Benchmark v2.5.1+ edge cases: season ranges without 第, Scene language/edition tags, multi-bracket sub groups, "The Long Season 2023", TV+Movie bundles, banners & numbering
+    assert_eq!(clean_query_name("【美剧】绝命毒师 1-5季全 4K HDR").0, "绝命毒师");
+    assert_eq!(clean_query_name("雾山五行 (2020) 1-2季 4K").0, "雾山五行");
+    assert_eq!(clean_query_name("进击的巨人 全四季+完结篇").0, "进击的巨人");
+
+    let (q_par, y_par, _) = clean_query_name("Parasite.2019.KOREAN.1080p.BluRay.x265");
+    assert_eq!(q_par, "Parasite");
+    assert_eq!(y_par.as_deref(), Some("2019"));
+    assert_eq!(clean_query_name("Se7en.1995.REMASTERED.1080p.BluRay.x264").0, "Se7en");
+    assert_eq!(clean_query_name("[阳光电影-www.ygdy8.com]流浪地球2.2023.BD.1080P").0, "流浪地球2");
+
+    let (q_ying, _, _) = clean_query_name("【樱都字幕组】 [我推的孩子 第二季 / Oshi no Ko S2] [01-13] [1080p] [简体内嵌]");
+    assert_eq!(q_ying, "我推的孩子");
+    let (q_sg, _, _) = clean_query_name("[异域-11番小队][命运石之门][Steins;Gate][1-24+OVA][BDRIP]");
+    assert_eq!(q_sg, "命运石之门 / Steins;Gate");
+    let (q_jelly, _, _) = clean_query_name("【喵萌奶茶屋】★04月新番★[夜晚的水母不会游泳 / Yoru no Kurage wa Oyogenai][01-12][1080p][简日双语][招募翻译]");
+    assert_eq!(q_jelly, "夜晚的水母不会游泳 / Yoru no Kurage wa Oyogenai");
+
+    let (q_ls, y_ls, _) = clean_query_name("The.Long.Season.2023.S01.2160p.WEB-DL");
+    assert_eq!(q_ls, "The Long Season");
+    assert_eq!(y_ls.as_deref(), Some("2023"));
+
+    let (_, _, g_kon) = clean_query_name("[VCB-Studio] K-ON! / 轻音少女 10-bit 1080p HEVC BDRip [S1+S2+Movie Fin]");
+    assert_ne!(g_kon, "movie");
+    let (_, _, g_jjk) = clean_query_name("咒术回战 第1-2季+剧场版0");
+    assert_ne!(g_jjk, "movie");
+
+    assert_eq!(clean_query_name("01. 教父").0, "教父");
+    assert_eq!(clean_query_name("🔥2024必看🔥 好东西").0, "好东西");
+    assert_eq!(clean_query_name("奥本海默 IMAX版").0, "奥本海默");
+    assert_eq!(clean_query_name("战狼2 HD国语中字").0, "战狼2");
 }
 
 #[test]

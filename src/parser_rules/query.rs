@@ -138,7 +138,7 @@ pub fn has_tv_batch_hint(text: &str) -> bool {
     static RE_TV_HINT: OnceLock<Regex> = OnceLock::new();
     let re = RE_TV_HINT.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*\d+\s*集|全集|第[一二三四五六七八九十\d]+(?:[-~+、][一二三四五六七八九十\d]+)?[季部]|(?:^|[\s._-])(?:EP?\d{1,4}(?:[-~]EP?\d{1,4})?|S\d{1,2}(?:[-~]S?\d{1,2})?)(?:$|[\s._-]))",
+            r"(?i)(?:全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*集|全集|全[一二三四五六七八九十\d]+[季部]|第?[一二三四五六七八九十\d]+\s*[-~+、]\s*[一二三四五六七八九十\d]+\s*[季部]|第[一二三四五六七八九十\d]+[季部]|S\d{1,2}\s*\+\s*S\d{1,2}|TV\s*\+|(?:^|[\s._\-\[\(])(?:EP?\d{1,4}(?:[-~]EP?\d{1,4})?|S\d{1,2}(?:[-~]S?\d{1,2})?)(?:$|[\s._\-\]\)]))",
         )
         .unwrap()
     });
@@ -147,24 +147,34 @@ pub fn has_tv_batch_hint(text: &str) -> bool {
 
 fn unwrap_or_strip_leading_groups(input: &str) -> String {
     static RE_ONE_LEAD: OnceLock<Regex> = OnceLock::new();
+    static RE_ALL_BRACKETS: OnceLock<Regex> = OnceLock::new();
     let re_one = RE_ONE_LEAD.get_or_init(|| Regex::new(r"^[\[【]([^\]】]+)[\]】]\s*").unwrap());
+    let re_all = RE_ALL_BRACKETS.get_or_init(|| Regex::new(r"[\[【]([^\]】]+)[\]】]").unwrap());
     let mut s = input.trim().to_string();
 
-    // Strip up to 2 leading [Group] tags, but if stripping the current bracket leaves nothing
-    // (e.g. "【喵萌】 [TitleA / TitleB]" after tech tags are gone), unwrap the bracket instead of deleting the title.
-    for _ in 0..3 {
-        if let Some(c) = re_one.captures(&s) {
-            let full = c.get(0).unwrap();
-            let inner = c[1].trim().to_string();
-            let rest = s[full.end()..].trim().to_string();
-            if rest.is_empty() {
-                s = inner;
-                break;
-            }
-            // Only strip if rest still has real non-empty content
-            s = rest;
+    // Strip at most 1 leading [ReleaseGroup]/[Category] bracket when followed by remaining content
+    if let Some(c) = re_one.captures(&s) {
+        let full = c.get(0).unwrap();
+        let inner = c[1].trim().to_string();
+        let rest = s[full.end()..].trim().to_string();
+        if rest.is_empty() {
+            s = inner;
         } else {
-            break;
+            s = rest;
+        }
+    }
+
+    // If what remains is a sequence of bracketed titles like "[命运石之门][Steins;Gate]" or "[TitleA / TitleB]",
+    // unwrap and join them with " / " so multi-alias splitting picks up all titles cleanly.
+    let outside = re_all.replace_all(&s, " ");
+    if outside.trim().is_empty() {
+        let parts: Vec<String> = re_all
+            .captures_iter(&s)
+            .map(|c| c[1].trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            s = parts.join(" / ");
         }
     }
     s
@@ -186,11 +196,13 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
     let orig_lower = orig.to_lowercase();
     let re_movie = RE_MOVIE_WORD
         .get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])movie(?:[^A-Za-z]|$)").unwrap());
-    let guessed = if orig.contains("剧场版")
-        || orig.contains("电影版")
-        || orig.contains("The Movie")
-        || orig_lower.contains("gekijouban")
-        || re_movie.is_match(orig)
+    let is_tv_bundle = has_tv_batch_hint(orig);
+    let guessed = if !is_tv_bundle
+        && (orig.contains("剧场版")
+            || orig.contains("电影版")
+            || orig.contains("The Movie")
+            || orig_lower.contains("gekijouban")
+            || re_movie.is_match(orig))
     {
         "movie".to_string()
     } else {
@@ -215,30 +227,55 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
 
     let year = bracket_yr.clone().or(plain_yr);
 
-    let re_banner = RE_BANNER.get_or_init(|| Regex::new(r"[★☆][^★☆]{1,30}[★☆]").unwrap());
-    let re_btech = RE_BRACKET_TECH.get_or_init(|| {
+    static RE_BRACKET_TECH_ROUND: OnceLock<Regex> = OnceLock::new();
+    static RE_BRACKET_TECH_CURLY: OnceLock<Regex> = OnceLock::new();
+    static RE_LEAD_INDEX: OnceLock<Regex> = OnceLock::new();
+
+    let re_banner = RE_BANNER.get_or_init(|| Regex::new(r"[★☆🔥💥🎬🌟][^★☆🔥💥🎬🌟]{1,30}[★☆🔥💥🎬🌟]").unwrap());
+    let tech_inner = concat!(
+        r"(?:",
+        r"1080p?|2160p?|720p?|480p?|4K|1920[xX]1080|3840[xX]2160|1280[xX]720|BDRip|BDMV|BluRay|Blu-?Ray|WEB-?DL|WEBRip|HDTV|",
+        r"HEVC|x\.?265|x\.?264|H\.?265|H\.?264|AV1|AVC|FLAC|Opus|AAC|DTS|DDP\d?|DD-?AC3|AC3|CRF\d+|",
+        r"字幕|全\d+[集回期话]|简日双语|简繁日?内封|简繁外挂|简繁内嵌|简繁|简体内嵌|繁体内嵌|内封|招募|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
+        r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|更多资源|防失联|公众号|\d{1,2}月新番|",
+        r"tmdbid\s*=|tmdb\s*-|",
+        r"\bCHS\b|\bCHT\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
+        r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|VOSTFR|SUBFRENCH",
+        r")"
+    );
+    static RE_BRACKET_EXACT: OnceLock<Regex> = OnceLock::new();
+    let re_btech_sq = RE_BRACKET_TECH.get_or_init(|| {
+        Regex::new(&format!(r"(?i)[\[【][^\]】]*?{}[^\]】]*?[\]】]", tech_inner)).unwrap()
+    });
+    let re_btech_rd = RE_BRACKET_TECH_ROUND.get_or_init(|| {
+        Regex::new(&format!(r"(?i)[\(（][^\)）]*?{}[^\)）]*?[\)）]", tech_inner)).unwrap()
+    });
+    let re_btech_cu = RE_BRACKET_TECH_CURLY.get_or_init(|| {
+        Regex::new(&format!(r"(?i)\{{[^\}}]*?{}[^\}}]*?\}}", tech_inner)).unwrap()
+    });
+    let re_bexact = RE_BRACKET_EXACT.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)[\(（\[【\{][^\)）\]】\}]*?(?:",
-            r"1080p?|2160p?|720p?|480p?|4K|BDRip|BDMV|BluRay|Blu-?Ray|WEB-?DL|WEBRip|HDTV|",
-            r"HEVC|x265|x264|H\.?265|H\.?264|AV1|AVC|FLAC|Opus|AAC|DTS|DDP\d?|DD-?AC3|AC3|CRF\d+|",
-            r"字幕|全\d+[集回期话]|简日双语|简繁日?内封|简繁|内封|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
-            r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|",
-            r"tmdbid\s*=|tmdb\s*-|",
-            r"\bCHS\b|\bCHT\b|\bBIG5\b|\bGB\b|\bBaha\b|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|",
-            r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|VOSTFR|SUBFRENCH|",
-            r"^(?:S\d+\s*)?(?:MOVIE|OVA|OAD|WEB)?\s*(?:Reseed\s*)?(?:V\d+\s*)?(?:Fin|Batch)$|",
-            r"^[0-9A-Fa-f]{8}$",
-            r")[^\)）\]】\}]*?[\)）\]】\}]"
+            r"(?i)[\[\(【（]\s*(?:",
+            r"(?:简体|繁体|中字|国语|粤语|日语|韩语)|",
+            r"\d{1,3}\s*[-~]\s*\d{1,3}(?:\s*\+\s*(?:OVA|OAD|SP\d*|Movie))?(?:\s*合集)?|",
+            r"(?:S\d+(?:\s*\+\s*S\d+)*(?:\s*\+\s*Movie)?\s*)?(?:MOVIE|OVA|OAD|WEB)?\s*(?:Reseed\s*)?(?:V\d+\s*)?(?:Fin|Batch)|",
+            r"[0-9A-Fa-f]{8}",
+            r")\s*[\]\)】）]"
         ))
         .unwrap()
     });
     let re_pcour = RE_PAREN_COUR
         .get_or_init(|| Regex::new(r"(?i)[\(\[（](?:Cour|Part)\s*\d+[\)\]）]").unwrap());
+    let re_lidx = RE_LEAD_INDEX.get_or_init(|| Regex::new(r"^\d{1,2}\.\s+").unwrap());
 
     let mut s = re_banner.replace_all(orig, " ").to_string();
-    s = re_btech.replace_all(&s, " ").to_string();
+    s = re_btech_sq.replace_all(&s, " ").to_string();
+    s = re_btech_rd.replace_all(&s, " ").to_string();
+    s = re_btech_cu.replace_all(&s, " ").to_string();
+    s = re_bexact.replace_all(&s, " ").to_string();
     s = re_pcour.replace_all(&s, " ").to_string();
     s = unwrap_or_strip_leading_groups(&s);
+    s = re_lidx.replace(&s, "").to_string();
     s = re_byr
         .replace_all(&s, |caps: &regex::Captures<'_>| {
             let valid_release_yr = caps
@@ -277,31 +314,38 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
     let re_scut = RE_SEASON_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s+(?:",
-            r"S\d{1,2}(?:[-~]\d{1,2})?(?:E\d{1,4})?|",
+            r"S\d{1,2}(?:[-~]S?\d{1,2})?(?:E\d{1,4})?|",
             r"EP?\d{1,4}(?:\s*[-~]\s*(?:EP?)?\d{1,4})?|",
-            r"Season\s*\d+|\d+(?:st|nd|rd|th)\s+Season|",
-            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季部]",
-            r")(?:\b|[\s\W季部全集]|$).*$"
+            r"Season\s*\d{1,2}(?:\b|[^0-9A-Za-z]|$)|\d{1,2}(?:st|nd|rd|th)\s+Season\b|",
+            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季部]|",
+            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季部]|",
+            r"全[一二三四五六七八九十\d]+[季部]|",
+            r"TV\s*\+",
+            r").*$"
         ))
         .unwrap()
     });
     let re_tcut = RE_TECH_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:^|\s)(?:",
-            r"(?:2160p|1080p|720p|480p|4K|UHD)(?:[^A-Za-z0-9]|$)|",
-            r"(?:BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WEBRip|HDRip|DVDRip|Remux|IMAX|",
+            r"(?:2160p|1080p|720p|480p|4K|UHD|IMAX)(?:[^A-Za-z0-9]|$)|",
+            r"(?:BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WEBRip|HDRip|DVDRip|Remux|BD|",
             r"HEVC|x265|x264|H265|H264|AV1|AVC|(?:10|8)-?bit|Ma10p|Hi10p|HDR|HDR10|DV|DoVi|",
             r"FLAC|Opus|AAC|DTS|DTS-HD|TrueHD|AC3|DDP\d?|LPCM|CRF\d+|TVA|\d{2,3}fps|",
+            r"KOREAN|JAPANESE|GERMAN|FRENCH|SPANISH|ITALIAN|CANTONESE|MANDARIN|CHINESE|MULTi|",
+            r"REPACK|PROPER|REMASTERED|EXTENDED|UNRATED|THEATRICAL|DIRECTORS?[\s.]?CUT|CRITERION|CC|",
+            r"Black\s+and\s+Chrome\s+Edition|",
             r"Episodes?\s+\d+(?:\s*[-~]\s*\d+)?|Ep\.?\s*\d+\s*[-~]\s*\d+|",
             r"Complete|Batch|Fin|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?)\b|",
+            r"HD(?:国语|粤语|中字|高清)|",
             r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
             r"(?:国语|国英|国粤|韩语|日语|中英|中文字幕|内封).*$|",
-            r"全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*\d+\s*集|全集",
+            r"全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*集|全集",
             r").*$"
         ))
         .unwrap()
     });
-    let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"\s+((?:19|20)\d{2})\s*$").unwrap());
+    let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"(?:\s+|-)((?:19|20)\d{2})\s*$").unwrap());
     let re_tgrp = RE_TRAIL_GROUP.get_or_init(|| Regex::new(r"\s+-[A-Za-z0-9_]+$").unwrap());
 
     s = re_scut.replace(&s, "").to_string();
