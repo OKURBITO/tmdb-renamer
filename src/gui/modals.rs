@@ -8,6 +8,14 @@ use super::RenamerApp;
 use tmdb_renamer::config::{MediaServerKind, MediaType, TmdbIdTagMode, TransferMode};
 use tmdb_renamer::parser_rules::norm_path_str;
 use tmdb_renamer::tmdb_client::TMDBMatch;
+use tmdb_renamer::updater::{relaunch_exe, ReleaseInfo};
+
+pub struct UpdateModal {
+    pub release: ReleaseInfo,
+    pub downloading: bool,
+    pub error: Option<String>,
+    pub installed_exe: Option<PathBuf>,
+}
 
 pub struct UndoConfirmModal {
     pub timestamp: u64,
@@ -41,6 +49,7 @@ pub fn render_all_modals(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
     render_manual_modal(app, ctx, pal);
     render_confirm_exec_modal(app, ctx, pal);
     render_undo_confirm_modal(app, ctx, pal);
+    render_update_modal(app, ctx, pal);
     render_popup_modal(app, ctx, pal);
 }
 
@@ -258,6 +267,14 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
             ui.horizontal(|ui| {
                 toggle_pill(ui, &mut app.cfg.auto_scan_on_drop, "拖入文件夹后自动开始扫描", pal)
                     .on_hover_text("开启后，将文件夹拖进窗口时自动开始扫描并匹配 TMDB（需已配置 TMDB Key）");
+                toggle_pill(ui, &mut app.cfg.auto_check_updates, "启动时自动检查 GitHub 更新", pal)
+                    .on_hover_text("开启后，每次启动静默查询一次 GitHub 最新 Release");
+                if ui
+                    .add_enabled(!app.checking_update, egui::Button::new("🔄 立即检查更新"))
+                    .clicked()
+                {
+                    app.start_check_update(true, ctx.clone());
+                }
             });
 
             ui.add_space(10.0);
@@ -649,5 +666,115 @@ fn render_popup_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
         if close {
             app.popup_title = None;
         }
+    }
+}
+
+fn render_update_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    let mut start_download = None;
+    let mut do_restart = None;
+    let mut close_modal = false;
+
+    if let Some(um) = &app.update_modal {
+        egui::Window::new("发现新版本 Release")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    pill_badge(
+                        ui,
+                        concat!("当前 v", env!("CARGO_PKG_VERSION")),
+                        pal.text_secondary,
+                        pal.bg_subtle,
+                    );
+                    ui.label("->");
+                    pill_badge(ui, &format!("最新 {}", um.release.tag_name), pal.success, pal.success_soft);
+                    if um.release.asset_size > 0 {
+                        let mb = (um.release.asset_size as f64) / (1024.0 * 1024.0);
+                        ui.label(
+                            RichText::new(format!("{:.2} MB", mb))
+                                .size(12.0)
+                                .color(pal.text_secondary),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&um.release.title)
+                        .strong()
+                        .size(14.0)
+                        .color(pal.text_primary),
+                );
+                ui.add_space(6.0);
+
+                if !um.release.notes.is_empty() {
+                    egui::Frame::none()
+                        .fill(pal.bg_subtle)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::same(8.0))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&um.release.notes)
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if um.downloading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在从 GitHub 下载并校验新版本，请稍候...")
+                                .color(pal.accent),
+                        );
+                    });
+                    ui.add_space(6.0);
+                } else if let Some(ref exe_path) = um.installed_exe {
+                    pill_badge(
+                        ui,
+                        "新版本下载并替换完成！点击「立即重启生效」即可运行新版本。",
+                        pal.success,
+                        pal.success_soft,
+                    );
+                    ui.add_space(6.0);
+                    do_restart = Some(exe_path.clone());
+                } else if let Some(ref err) = um.error {
+                    ui.label(RichText::new(err).color(pal.danger).size(12.5));
+                    ui.add_space(6.0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(ref exe_path) = do_restart.clone() {
+                        if primary_btn(ui, true, "立即重启生效", pal.success)
+                            && relaunch_exe(exe_path).is_ok()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else if um.installed_exe.is_none() {
+                        let can_dl = !um.downloading && !um.release.download_url.is_empty();
+                        if primary_btn(ui, can_dl, "立即下载并更新", pal.accent) {
+                            start_download = Some(um.release.clone());
+                        }
+                    }
+                    if !um.release.html_url.is_empty() && ui.button("打开 Release 页面").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&um.release.html_url));
+                    }
+                    if ui.add_enabled(!um.downloading, egui::Button::new("关闭")).clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+    }
+
+    if let Some(rel) = start_download {
+        app.start_download_update(rel, ctx.clone());
+    } else if close_modal {
+        app.update_modal = None;
     }
 }

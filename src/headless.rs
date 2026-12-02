@@ -41,6 +41,8 @@ pub struct CliRunOpts {
 pub enum CliAction {
     Gui,
     Help,
+    CheckUpdate,
+    SelfUpdate,
     AutoRun(CliRunOpts),
     Watch(CliRunOpts),
 }
@@ -53,7 +55,9 @@ pub fn cli_help_text() -> &'static str {
         "用法:\n",
         "  tmdb_renamer.exe                       启动桌面 GUI\n",
         "  tmdb_renamer.exe --auto-run <dir>      无头扫描并执行一次自动分类入库\n",
-        "  tmdb_renamer.exe --watch <dir>         常驻监听下载目录（忽略未完成文件并防抖）\n\n",
+        "  tmdb_renamer.exe --watch <dir>         常驻监听下载目录（忽略未完成文件并防抖）\n",
+        "  tmdb_renamer.exe --check-update        检查 GitHub 最新 Release\n",
+        "  tmdb_renamer.exe --update              检查并自动下载替换新版可执行程序\n\n",
         "可选参数:\n",
         "  --output <dir>         覆盖目标媒体库根目录（启用自动二级分类路由）\n",
         "  --mode <move|hardlink|copy>  覆盖转移模式\n",
@@ -84,6 +88,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
+            "--check-update" => return Ok(CliAction::CheckUpdate),
+            "--update" => return Ok(CliAction::SelfUpdate),
             "--auto-run" => {
                 is_auto = true;
                 let dir = args
@@ -934,6 +940,53 @@ pub fn run_cli(action: CliAction) -> i32 {
         CliAction::Help => {
             println!("{}", cli_help_text());
             0
+        }
+        CliAction::CheckUpdate => {
+            let cfg = AppConfig::load();
+            match crate::updater::check_for_update(&cfg.proxy) {
+                Ok(Some(rel)) => {
+                    println!(
+                        "发现新版本 {} ({}) -> {}",
+                        rel.tag_name, rel.title, rel.html_url
+                    );
+                    0
+                }
+                Ok(None) => {
+                    println!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    1
+                }
+            }
+        }
+        CliAction::SelfUpdate => {
+            crate::updater::cleanup_old_exe();
+            let cfg = AppConfig::load();
+            match crate::updater::check_for_update(&cfg.proxy) {
+                Ok(Some(rel)) => {
+                    println!("发现新版本 {}，正在下载 {}...", rel.tag_name, rel.asset_name);
+                    match crate::updater::download_and_install_update(&rel, &cfg.proxy) {
+                        Ok(p) => {
+                            println!("更新完成：{}，下次启动将运行 {}", p.display(), rel.tag_name);
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            1
+                        }
+                    }
+                }
+                Ok(None) => {
+                    println!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    1
+                }
+            }
         }
         CliAction::AutoRun(opts) => {
             let cfg = AppConfig::load();

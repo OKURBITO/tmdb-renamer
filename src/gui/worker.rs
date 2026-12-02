@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use super::modals::UndoConfirmModal;
+use super::modals::{UndoConfirmModal, UpdateModal};
 use super::win_shell::notify_explorer_refresh;
 use super::{RenamerApp, SummaryFilter};
 use tmdb_renamer::config::{
     AppConfig, MediaType, MediaTypePref, ScanMode, TmdbIdTagMode, TransferMode,
 };
+use tmdb_renamer::updater::{check_for_update, download_and_install_update, ReleaseInfo};
 use tmdb_renamer::parser_rules::{
     append_transfer_history, build_plan_items_with_opts, execute_chained_moves,
     execute_chained_transfers, load_last_rename_batch, load_last_transfer_batch, norm_path_str,
@@ -86,6 +87,11 @@ pub enum WorkerMsg {
         moved: usize,
         errors: Vec<String>,
     },
+    UpdateCheckDone {
+        manual: bool,
+        result: Result<Option<ReleaseInfo>, String>,
+    },
+    UpdateDownloadDone(Result<PathBuf, String>),
 }
 
 impl RenamerApp {
@@ -640,6 +646,37 @@ impl RenamerApp {
         });
     }
 
+    pub fn start_check_update(&mut self, manual: bool, ctx: egui::Context) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        if manual {
+            self.status = "正在检查 GitHub 最新版本...".to_string();
+        }
+        let proxy = self.cfg.proxy.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = check_for_update(&proxy);
+            let _ = tx.send(WorkerMsg::UpdateCheckDone { manual, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_download_update(&mut self, release: ReleaseInfo, ctx: egui::Context) {
+        if let Some(um) = &mut self.update_modal {
+            um.downloading = true;
+            um.error = None;
+        }
+        let proxy = self.cfg.proxy.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = download_and_install_update(&release, &proxy);
+            let _ = tx.send(WorkerMsg::UpdateDownloadDone(res));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn poll_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -794,6 +831,58 @@ impl RenamerApp {
                                 preview
                             ),
                         );
+                    }
+                }
+                WorkerMsg::UpdateCheckDone { manual, result } => {
+                    self.checking_update = false;
+                    match result {
+                        Ok(Some(rel)) => {
+                            let tag = rel.tag_name.clone();
+                            self.available_update = Some(rel.clone());
+                            if manual {
+                                self.status = format!("发现新版本 {}", tag);
+                                self.update_modal = Some(UpdateModal {
+                                    release: rel,
+                                    downloading: false,
+                                    error: None,
+                                    installed_exe: None,
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            self.available_update = None;
+                            if manual {
+                                self.status = concat!("已是最新版本 v", env!("CARGO_PKG_VERSION")).to_string();
+                                self.show_popup(
+                                    "检查更新",
+                                    format!(
+                                        "当前 v{} 已是 GitHub 上的最新 Release！",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.status = "检查更新失败".to_string();
+                                self.show_popup("检查更新失败", e);
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::UpdateDownloadDone(res) => {
+                    if let Some(um) = &mut self.update_modal {
+                        um.downloading = false;
+                        match res {
+                            Ok(exe_path) => {
+                                um.installed_exe = Some(exe_path);
+                                um.error = None;
+                                self.status = format!("新版本 {} 已就绪 · 请重启生效", um.release.tag_name);
+                            }
+                            Err(e) => {
+                                um.error = Some(e);
+                            }
+                        }
                     }
                 }
             }

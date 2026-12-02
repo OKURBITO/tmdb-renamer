@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use modals::{render_all_modals, ConflictModal, ManualModal, UndoConfirmModal};
+use modals::{render_all_modals, ConflictModal, ManualModal, UndoConfirmModal, UpdateModal};
 use theme::{
     apply_modern_theme, card_frame, install_cjk_fonts, pill_badge, primary_btn, segment_btn,
     Palette, APP_ICON_RGBA,
@@ -22,6 +22,7 @@ use tmdb_renamer::parser_rules::{
     find_collision_map, load_last_rename_batch, norm_path_str, path_key, FolderPlan, ItemKind,
 };
 use tmdb_renamer::tmdb_client::{TMDBClient, TMDBMatch};
+use tmdb_renamer::updater::{cleanup_old_exe, ReleaseInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SummaryFilter {
@@ -57,6 +58,9 @@ pub struct RenamerApp {
     pub manual_modal: Option<ManualModal>,
     pub conflict_modal: Option<ConflictModal>,
     pub undo_confirm: Option<UndoConfirmModal>,
+    pub update_modal: Option<UpdateModal>,
+    pub available_update: Option<ReleaseInfo>,
+    pub checking_update: bool,
     pub has_undo_history: bool,
     pub confirm_exec: bool,
     pub popup_title: Option<String>,
@@ -66,6 +70,7 @@ pub struct RenamerApp {
 }
 
 pub fn run() -> eframe::Result<()> {
+    cleanup_old_exe();
     let icon = egui::IconData {
         rgba: APP_ICON_RGBA.to_vec(),
         width: 64,
@@ -99,7 +104,7 @@ impl RenamerApp {
         let logo_tex = Some(ctx.load_texture("app_logo", img, egui::TextureOptions::LINEAR));
         let cfg = AppConfig::load();
         let custom_extra_dirs_text = cfg.custom_extra_dirs.join(", ");
-        Self {
+        let mut app = Self {
             cfg,
             show_api_key: false,
             show_settings: false,
@@ -119,6 +124,9 @@ impl RenamerApp {
             manual_modal: None,
             conflict_modal: None,
             undo_confirm: None,
+            update_modal: None,
+            available_update: None,
+            checking_update: false,
             has_undo_history: load_last_rename_batch(&AppConfig::history_path())
                 .ok()
                 .flatten()
@@ -128,7 +136,11 @@ impl RenamerApp {
             popup_body: String::new(),
             logo_tex,
             cached_client: None,
+        };
+        if app.cfg.auto_check_updates {
+            app.start_check_update(false, ctx.clone());
         }
+        app
     }
 
     pub fn apply_picked_media_dir(&mut self, raw: &Path) {
@@ -413,6 +425,27 @@ impl eframe::App for RenamerApp {
                             .color(pal.text_primary),
                     );
                     pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), pal.accent, pal.accent_soft);
+                    if let Some(rel) = self.available_update.clone() {
+                        let up_btn = egui::Button::new(
+                            RichText::new(format!("⬆ 发现新版 {}", rel.tag_name))
+                                .color(pal.success)
+                                .strong(),
+                        )
+                        .fill(pal.success_soft)
+                        .stroke(Stroke::new(1.0_f32, pal.success));
+                        if ui
+                            .add(up_btn)
+                            .on_hover_text("点击查看 GitHub Release 更新日志并下载替换")
+                            .clicked()
+                        {
+                            self.update_modal = Some(UpdateModal {
+                                release: rel,
+                                downloading: false,
+                                error: None,
+                                installed_exe: None,
+                            });
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let theme_lbl = if self.cfg.dark_mode { "☀ 浅色" } else { "🌙 深色" };
@@ -420,6 +453,13 @@ impl eframe::App for RenamerApp {
                             self.cfg.dark_mode = !self.cfg.dark_mode;
                             apply_modern_theme(ctx, self.cfg.dark_mode);
                             self.cfg.save();
+                        }
+                        if ui
+                            .add_enabled(!self.checking_update, egui::Button::new("🔄 检查更新"))
+                            .on_hover_text("查询 GitHub 最新 Release，若有新版本可一键下载替换")
+                            .clicked()
+                        {
+                            self.start_check_update(true, ctx.clone());
                         }
                         let key_missing = self.cfg.api_key.trim().is_empty();
                         let settings_btn = egui::Button::new(RichText::new("⚙ 设置").color(

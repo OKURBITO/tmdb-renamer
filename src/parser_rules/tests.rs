@@ -2080,3 +2080,66 @@ fn test_v301_review_fixes_watch_quarantine_bdmv_nfo_and_air_date_versions() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_updater_semver_release_parse_swap_and_cli() {
+    use crate::headless::{parse_cli_args, CliAction};
+    use crate::updater::{
+        install_staged_binary, is_newer_version, old_backup_path, parse_release_json, parse_semver,
+    };
+
+    assert_eq!(parse_semver("v3.0.1"), Some((3, 0, 1, false)));
+    assert_eq!(parse_semver("3.1.0-beta.1"), Some((3, 1, 0, true)));
+    assert!(is_newer_version("v3.0.2", "3.0.1"));
+    assert!(is_newer_version("3.1.0", "v3.0.9"));
+    assert!(is_newer_version("v3.0.2", "3.0.2-rc1"));
+    assert!(!is_newer_version("v3.0.1", "3.0.1"));
+    assert!(!is_newer_version("v2.9.9", "3.0.1"));
+
+    let mock_json = serde_json::json!({
+        "tag_name": "v3.1.0",
+        "name": "v3.1.0 - 自动更新测试",
+        "body": "新增一键升级能力",
+        "html_url": "https://github.com/OKURBITO/tmdb-renamer/releases/tag/v3.1.0",
+        "assets": [
+            {
+                "name": "checksums.txt",
+                "browser_download_url": "https://example.com/checksums.txt",
+                "size": 128
+            },
+            {
+                "name": "tmdb_renamer.exe",
+                "browser_download_url": "https://example.com/tmdb_renamer.exe",
+                "size": 5000000
+            }
+        ]
+    });
+    let rel = parse_release_json(&mock_json).unwrap();
+    assert_eq!(rel.tag_name, "v3.1.0");
+    assert_eq!(rel.version, "3.1.0");
+    assert_eq!(rel.asset_name, "tmdb_renamer.exe");
+    assert_eq!(rel.download_url, "https://example.com/tmdb_renamer.exe");
+    assert_eq!(rel.asset_size, 5_000_000);
+
+    // Safe staged binary swap + .old backup creation
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_updater_{}", stamp));
+    fs::create_dir_all(&root).unwrap();
+    let target_exe = root.join("tmdb_renamer.exe");
+    let staged_new = root.join("tmdb_renamer.exe.new");
+    fs::write(&target_exe, vec![b'A'; 2048]).unwrap();
+    fs::write(&staged_new, vec![b'B'; 2048]).unwrap();
+
+    install_staged_binary(&target_exe, &staged_new).unwrap();
+    assert_eq!(fs::read(&target_exe).unwrap(), vec![b'B'; 2048]);
+    assert_eq!(fs::read(old_backup_path(&target_exe)).unwrap(), vec![b'A'; 2048]);
+    assert!(!staged_new.exists());
+
+    assert_eq!(parse_cli_args(&["--check-update".into()]), Ok(CliAction::CheckUpdate));
+    assert_eq!(parse_cli_args(&["--update".into()]), Ok(CliAction::SelfUpdate));
+
+    let _ = fs::remove_dir_all(&root);
+}

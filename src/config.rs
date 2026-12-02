@@ -350,6 +350,7 @@ pub struct AppConfig {
     pub media_server_kind: MediaServerKind,
     pub media_server_url: String,
     pub media_server_token: String,
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -385,6 +386,7 @@ impl Default for AppConfig {
             media_server_kind: MediaServerKind::None,
             media_server_url: String::new(),
             media_server_token: String::new(),
+            auto_check_updates: true,
         }
     }
 }
