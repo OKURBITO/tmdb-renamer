@@ -1962,3 +1962,121 @@ fn test_live_200_high_freq_netdisk_and_bt_fixes() {
     );
     assert!(c_slash.iter().any(|c| c == "超电磁侠孔巴特拉V"));
 }
+
+
+#[test]
+fn test_v301_review_fixes_watch_quarantine_bdmv_nfo_and_air_date_versions() {
+    use crate::config::{CustomRules, MediaType, TransferMode};
+    use crate::headless::{
+        extract_display_year, resolve_plan_work_root, should_quarantine_move,
+    };
+    use crate::planner::collect_scan_targets_for_paths;
+    use crate::tmdb_client::EpisodeDetail;
+
+    // 1. Watch per-entry target collection ignores sibling unfinished folders & quarantine dir
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_v301_{}", stamp));
+    let done_dir = root.join("Dune.2021.2160p");
+    let wip_dir = root.join("StillDownloading.2024");
+    let q_dir = root.join("_待人工核对");
+    fs::create_dir_all(&done_dir).unwrap();
+    fs::create_dir_all(&wip_dir).unwrap();
+    fs::create_dir_all(&q_dir).unwrap();
+    fs::write(done_dir.join("Dune.2021.mkv"), b"v").unwrap();
+    fs::write(wip_dir.join("wip.mkv.!qB"), b"p").unwrap();
+    fs::write(q_dir.join("q.mkv"), b"q").unwrap();
+
+    let targets = collect_scan_targets_for_paths(
+        &root,
+        &[done_dir.clone(), q_dir.clone()],
+        &["_待人工核对".to_string()],
+        &CustomRules::default(),
+    );
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].src_dir, done_dir);
+
+    // 2. Hardlink/Copy mode never physically moves seeding sources into quarantine
+    assert!(should_quarantine_move(true, TransferMode::Move));
+    assert!(!should_quarantine_move(true, TransferMode::Hardlink));
+    assert!(!should_quarantine_move(true, TransferMode::Copy));
+    assert!(!should_quarantine_move(false, TransferMode::Move));
+
+    // 3. Single-disc Movie BDMV resolves work root to the movie folder, NOT category parent
+    let cat_dir = root.join("Lib/电影/外语电影");
+    let bdmv_dst = cat_dir.join("阿凡达 (2009)");
+    fs::create_dir_all(bdmv_dst.join("BDMV")).unwrap();
+    let bdmv_plan = FolderPlan {
+        src_dir: root.join("Avatar.2009.BDMV"),
+        src_dirs: vec![root.join("Avatar.2009.BDMV")],
+        src_files: Vec::new(),
+        target_parent_dir: cat_dir.clone(),
+        folder_name: "Avatar.2009.BDMV".into(),
+        query: "Avatar".into(),
+        year_hint: None,
+        media_type: MediaType::Movie,
+        display_title: "阿凡达 (2009)".into(),
+        tmdb_id: 19995,
+        season_override: None,
+        folder_season_overrides: BTreeMap::new(),
+        items: vec![RenameItem {
+            src: root.join("Avatar.2009.BDMV"),
+            dst: bdmv_dst.clone(),
+            kind: ItemKind::Main,
+        }],
+        collisions: Vec::new(),
+        status: PlanStatus::Ready,
+        executed: false,
+    };
+    assert_eq!(resolve_plan_work_root(&bdmv_plan), Some(bdmv_dst.clone()));
+
+    // 4. Display year extraction falls back to display_title when local folder had no year_hint (UTF-8 safe)
+    assert_eq!(extract_display_year("进击的巨人 (2013)", None), "2013");
+    assert_eq!(extract_display_year("进击的巨人 (2013)", Some("2013")), "2013");
+    assert_eq!(extract_display_year("NoYearTitle", None), "");
+    assert_eq!(extract_display_year("测试片)", None), "");
+
+    // 5. Air-date resolution respects keep_version_tag and keeps video/subtitle stems aligned
+    let show_dir = root.join("Running Man (2010)/Season 01");
+    let items = vec![
+        RenameItem {
+            src: root.join("Running.Man.2024-03-10.1080p.mkv"),
+            dst: show_dir.join("Running Man 2024-03-10.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: root.join("Running.Man.2024-03-10.chs.srt"),
+            dst: show_dir.join("Running Man 2024-03-10.chs.srt"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let resolved = resolve_air_date_episodes_with_opts(
+        items,
+        "Running Man (2010)",
+        &[15],
+        false,
+        |_| {
+            Ok(vec![EpisodeDetail {
+                season_number: 15,
+                episode_number: 10,
+                name: "Ep 10".into(),
+                air_date: "2024-03-10".into(),
+            }])
+        },
+    );
+    let names: Vec<String> = resolved
+        .iter()
+        .map(|it| it.dst.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Running Man S15E10.mkv".to_string(),
+            "Running Man S15E10.chs.srt".to_string(),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

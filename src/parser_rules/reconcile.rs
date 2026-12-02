@@ -918,11 +918,26 @@ where
 }
 
 /// Resolve date-named TV files (`YYYY-MM-DD` / `YYYYMMDD`) against TMDB episode `air_date` metadata
-/// into canonical `Season XX/<Show> SxxExx<ext>` targets.
+/// into canonical `Season XX/<Show> SxxExx<ext>` targets (default: `keep_version_tag = false`).
 pub fn resolve_air_date_episodes<FD>(
+    items: Vec<RenameItem>,
+    show_base_title: &str,
+    season_nums: &[i32],
+    details_fetcher: FD,
+) -> Vec<RenameItem>
+where
+    FD: FnMut(i32) -> Result<Vec<crate::tmdb_client::EpisodeDetail>, String>,
+{
+    resolve_air_date_episodes_with_opts(items, show_base_title, season_nums, false, details_fetcher)
+}
+
+/// Resolve date-named TV files against TMDB episode `air_date` metadata while respecting
+/// `keep_version_tag` and multi-version slot rules so videos and untagged sibling subtitles stay aligned.
+pub fn resolve_air_date_episodes_with_opts<FD>(
     mut items: Vec<RenameItem>,
     show_base_title: &str,
     season_nums: &[i32],
+    keep_version_tag: bool,
     mut details_fetcher: FD,
 ) -> Vec<RenameItem>
 where
@@ -967,24 +982,88 @@ where
         return items;
     }
 
-    let safe_base = super::query::strip_year_suffix(&sanitize_filename(show_base_title, 160));
-    let mut changed = false;
+    struct ResolvedDateEntry {
+        idx: usize,
+        s_num: i32,
+        ep_num: i32,
+        part_tag: String,
+        ver_suffix: String,
+        use_ext: String,
+        is_sub: bool,
+    }
+
+    type AirSlotKey = (i32, i32, String);
+    type AirDirVerMap = HashMap<(AirSlotKey, String), Vec<String>>;
+    let mut entries: Vec<ResolvedDateEntry> = Vec::new();
+    let mut vid_counts: HashMap<AirSlotKey, usize> = HashMap::new();
+    let mut dir_versions: AirDirVerMap = HashMap::new();
+
     for (idx, ad) in date_indices {
         let Some(&(s_num, ep_num)) = air_map.get(&ad) else {
             continue;
         };
-        let it = &mut items[idx];
+        let it = &items[idx];
         let src_bn = it.src.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let (_, ext_only) = super::query::split_ext_pair(src_bn);
+        let is_sub = super::query::SUB_EXT.contains(&ext_only.to_lowercase().as_str());
         let (stem, full_ext) = super::query::split_media_ext(src_bn);
-        let ver_suffix = super::episode::extract_version_tag(&stem);
+        let ver_suffix = if keep_version_tag {
+            super::episode::extract_version_tag(&stem)
+        } else {
+            String::new()
+        };
         let part_tag = super::episode::extract_part_tag(src_bn);
         let dst_bn = it.dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let (_, dst_ext) = super::query::split_media_ext(dst_bn);
-        let use_ext = if dst_ext.is_empty() { &full_ext } else { &dst_ext };
+        let use_ext = if dst_ext.is_empty() {
+            full_ext
+        } else {
+            dst_ext
+        };
+
+        let slot_key = (s_num, ep_num, part_tag.clone());
+        if !is_sub {
+            *vid_counts.entry(slot_key.clone()).or_insert(0) += 1;
+            if !ver_suffix.is_empty() {
+                let dkey = it.src.parent().map(path_key).unwrap_or_default();
+                let list = dir_versions.entry((slot_key, dkey)).or_default();
+                if !list.iter().any(|v| v == &ver_suffix) {
+                    list.push(ver_suffix.clone());
+                }
+            }
+        }
+        entries.push(ResolvedDateEntry {
+            idx,
+            s_num,
+            ep_num,
+            part_tag,
+            ver_suffix,
+            use_ext,
+            is_sub,
+        });
+    }
+
+    let safe_base = super::query::strip_year_suffix(&sanitize_filename(show_base_title, 160));
+    let mut changed = false;
+    for e in entries {
+        let it = &mut items[e.idx];
+        let slot_key = (e.s_num, e.ep_num, e.part_tag.clone());
+        let cnt = vid_counts.get(&slot_key).copied().unwrap_or(0);
+        let eff_ver = if cnt <= 1 {
+            String::new()
+        } else if !e.is_sub || !e.ver_suffix.is_empty() {
+            e.ver_suffix
+        } else {
+            let dkey = it.src.parent().map(path_key).unwrap_or_default();
+            match dir_versions.get(&(slot_key, dkey)) {
+                Some(v) if v.len() == 1 => v[0].clone(),
+                _ => String::new(),
+            }
+        };
 
         let new_bn = format!(
             "{} S{:02}E{:02}{}{}{}",
-            safe_base, s_num, ep_num, part_tag, ver_suffix, use_ext
+            safe_base, e.s_num, e.ep_num, e.part_tag, eff_ver, e.use_ext
         );
         if let Some(d_dir) = it.dst.parent() {
             let show_root = d_dir
@@ -993,7 +1072,7 @@ where
                 .filter(|sf| sf.starts_with("Season "))
                 .and_then(|_| d_dir.parent())
                 .unwrap_or(d_dir);
-            it.dst = show_root.join(format!("Season {:02}", s_num)).join(new_bn);
+            it.dst = show_root.join(format!("Season {:02}", e.s_num)).join(new_bn);
             changed = true;
         }
     }

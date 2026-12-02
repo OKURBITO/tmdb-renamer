@@ -321,6 +321,7 @@ impl RenamerApp {
                     has_folder_overrides: !plan.folder_season_overrides.is_empty(),
                     append_ep_title,
                     append_season_name,
+                    keep_version_tag,
                     query: plan.query.clone(),
                     folder_name: plan.folder_name.clone(),
                     year_hint: plan.year_hint.clone(),
@@ -459,13 +460,16 @@ impl RenamerApp {
                 }
                 if cfg_post.write_minimal_nfo && p.tmdb_id != 0 {
                     if let Some(work_root) = tmdb_renamer::headless::resolve_plan_work_root(p) {
-                        let yr = p.year_hint.as_deref().unwrap_or("");
+                        let yr = tmdb_renamer::headless::extract_display_year(
+                            &p.display_title,
+                            p.year_hint.as_deref(),
+                        );
                         if let Err(e) = tmdb_renamer::headless::write_minimal_nfo_if_missing(
                             &work_root,
                             p.media_type,
                             p.tmdb_id,
                             &p.display_title,
-                            yr,
+                            &yr,
                         ) {
                             errors.push(format!("{} (写入 NFO): {}", p.display_title, e));
                         }

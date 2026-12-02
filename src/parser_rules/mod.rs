@@ -27,7 +27,8 @@ pub use query::{
 pub use reconcile::{
     attach_episode_titles, attach_season_names, detect_target_arc_season, find_collision_map,
     find_item_collisions, reconcile_tv_episodes, reconcile_tv_episodes_with_ctx,
-    reconcile_with_episode_group, resolve_air_date_episodes, validate_all_plans, ReconcileContext,
+    reconcile_with_episode_group, resolve_air_date_episodes, resolve_air_date_episodes_with_opts,
+    validate_all_plans, ReconcileContext,
 };
 pub use sequel::{
     build_sequel_base_names, build_sequel_search_queries, extract_sequel_num_from_rem,

@@ -3,7 +3,7 @@ use crate::parser_rules::{
     append_transfer_history, execute_chained_transfers, path_key, prune_empty_ancestors_below,
     prune_empty_dirs, safe_move, strip_year_suffix, FolderPlan, ItemKind, PlanStatus,
 };
-use crate::planner::{run_scan_pipeline, PlanExecConfig};
+use crate::planner::{run_scan_pipeline, run_scan_pipeline_for_entries, PlanExecConfig};
 use crate::tmdb_client::TMDBClient;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -404,9 +404,32 @@ pub fn write_minimal_nfo_if_missing(
     Ok(true)
 }
 
+/// Extract 4-digit year from `year_hint` or fall back to trailing `(YYYY)` in `display_title`.
+pub fn extract_display_year(display_title: &str, year_hint: Option<&str>) -> String {
+    if let Some(y) = year_hint {
+        let t = y.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let dt = display_title.trim();
+    if let Some((_, yr)) = dt.strip_suffix(')').and_then(|s| s.rsplit_once('(')) {
+        if yr.len() == 4 && yr.chars().all(|c| c.is_ascii_digit()) {
+            return yr.to_string();
+        }
+    }
+    String::new()
+}
+
 pub fn resolve_plan_work_root(fp: &FolderPlan) -> Option<PathBuf> {
     let first_main = fp.items.iter().find(|it| it.kind == ItemKind::Main)?;
     let parent = first_main.dst.parent()?;
+    if fp.media_type == MediaType::Movie
+        && (first_main.dst.is_dir() || first_main.src.is_dir())
+        && path_key(parent) == path_key(&fp.target_parent_dir)
+    {
+        return Some(first_main.dst.clone());
+    }
     if fp.media_type == MediaType::Tv {
         let p_name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if p_name.starts_with("Season ") {
@@ -414,6 +437,12 @@ pub fn resolve_plan_work_root(fp: &FolderPlan) -> Option<PathBuf> {
         }
     }
     Some(parent.to_path_buf())
+}
+
+/// Only physically move unapproved source folders into quarantine in `Move` mode;
+/// in `Hardlink` / `Copy` modes, hold them in place so active BT/PT seeding is never broken.
+pub fn should_quarantine_move(isolate_needs_review: bool, mode: TransferMode) -> bool {
+    isolate_needs_review && mode == TransferMode::Move
 }
 
 pub fn is_plan_auto_approved(fp: &FolderPlan) -> bool {
@@ -498,6 +527,50 @@ pub fn quarantine_needs_review(
     Ok(Some(target_dir))
 }
 
+fn is_local_endpoint(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    false
+}
+
+fn build_http_agent(proxy: &str) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10));
+
+    #[cfg(windows)]
+    {
+        let tls = native_tls::TlsConnector::new()
+            .map_err(|e| format!("TLS 初始化失败: {}", e))?;
+        builder = builder.tls_connector(std::sync::Arc::new(tls));
+    }
+
+    let proxy_trimmed = proxy.trim();
+    if !proxy_trimmed.is_empty() {
+        let p = ureq::Proxy::new(proxy_trimmed)
+            .map_err(|e| format!("代理地址无效 ({}): {}", proxy_trimmed, e))?;
+        builder = builder.proxy(p);
+    }
+
+    Ok(builder.build())
+}
+
 pub fn notify_media_server(cfg: &AppConfig) -> Result<bool, String> {
     if cfg.media_server_kind == MediaServerKind::None {
         return Ok(false);
@@ -508,10 +581,12 @@ pub fn notify_media_server(cfg: &AppConfig) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build();
+    let proxy = if is_local_endpoint(base) {
+        ""
+    } else {
+        cfg.proxy.as_str()
+    };
+    let agent = build_http_agent(proxy)?;
 
     let resp = match cfg.media_server_kind {
         MediaServerKind::Emby => {
@@ -547,14 +622,20 @@ pub fn send_webhook_notification(
     webhook_url: &str,
     payload: &serde_json::Value,
 ) -> Result<bool, String> {
+    send_webhook_notification_with_proxy(webhook_url, payload, "")
+}
+
+pub fn send_webhook_notification_with_proxy(
+    webhook_url: &str,
+    payload: &serde_json::Value,
+    proxy: &str,
+) -> Result<bool, String> {
     let url = webhook_url.trim();
     if url.is_empty() {
         return Ok(false);
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build();
+    let eff_proxy = if is_local_endpoint(url) { "" } else { proxy };
+    let agent = build_http_agent(eff_proxy)?;
     agent
         .post(url)
         .set("Content-Type", "application/json")
@@ -608,6 +689,16 @@ pub fn run_auto_batch(
     cfg: &AppConfig,
     opts: &CliRunOpts,
 ) -> AutoBatchReport {
+    run_auto_batch_for_entries(client, scan_dir, None, cfg, opts)
+}
+
+pub fn run_auto_batch_for_entries(
+    client: &TMDBClient,
+    scan_dir: &Path,
+    ready_entries: Option<&[PathBuf]>,
+    cfg: &AppConfig,
+    opts: &CliRunOpts,
+) -> AutoBatchReport {
     let out_dir_buf = opts.output_dir.clone().unwrap_or_else(|| {
         if cfg.output_root_dir.trim().is_empty() {
             PathBuf::new()
@@ -630,6 +721,24 @@ pub fn run_auto_batch(
         .as_deref()
         .unwrap_or(cfg.review_quarantine_dir.as_str());
 
+    let mut effective_extra_dirs = cfg.custom_extra_dirs.clone();
+    let q_trim = quarantine_cfg.trim();
+    if !q_trim.is_empty() {
+        let q_path = Path::new(q_trim);
+        if !q_path.is_absolute() {
+            if let Some(first_seg) = q_path.components().next() {
+                let seg = first_seg.as_os_str().to_string_lossy().trim().to_string();
+                if !seg.is_empty()
+                    && !effective_extra_dirs
+                        .iter()
+                        .any(|d| d.trim().eq_ignore_ascii_case(&seg))
+                {
+                    effective_extra_dirs.push(seg);
+                }
+            }
+        }
+    }
+
     let exec_cfg = PlanExecConfig {
         archive_extras: cfg.archive_extras,
         extras_root_dir: ex_opt,
@@ -638,15 +747,18 @@ pub fn run_auto_batch(
         category_rules: &cfg.category_rules,
         append_ep_title: cfg.append_ep_title,
         append_season_name: cfg.append_season_name,
-        custom_extra_dirs: &cfg.custom_extra_dirs,
+        custom_extra_dirs: &effective_extra_dirs,
         id_tag_mode: cfg.id_tag_mode,
         keep_version_tag: cfg.keep_version_tag,
         ignore_metadata_files: cfg.ignore_metadata_files,
         custom_rules: Some(&custom_rules),
     };
 
-    let (mut plans, warnings) =
-        run_scan_pipeline(client, scan_dir, ScanMode::Auto, cfg.media_type, &exec_cfg, |_, _| {});
+    let (mut plans, warnings) = if let Some(entries) = ready_entries {
+        run_scan_pipeline_for_entries(client, scan_dir, entries, cfg.media_type, &exec_cfg, |_, _| {})
+    } else {
+        run_scan_pipeline(client, scan_dir, ScanMode::Auto, cfg.media_type, &exec_cfg, |_, _| {})
+    };
     let mut report = AutoBatchReport {
         warnings,
         ..AutoBatchReport::default()
@@ -710,13 +822,13 @@ pub fn run_auto_batch(
 
             let nfo_written = if cfg.write_minimal_nfo && ok_cnt > 0 {
                 if let Some(work_root) = resolve_plan_work_root(fp) {
-                    let yr = fp.year_hint.as_deref().unwrap_or("");
+                    let yr = extract_display_year(&fp.display_title, fp.year_hint.as_deref());
                     write_minimal_nfo_if_missing(
                         &work_root,
                         fp.media_type,
                         fp.tmdb_id,
                         &fp.display_title,
-                        yr,
+                        &yr,
                     )
                     .unwrap_or(false)
                 } else {
@@ -754,7 +866,7 @@ pub fn run_auto_batch(
             report.events.push(ev);
         } else {
             let mut q_dst_str = None;
-            if !opts.dry_run && cfg.isolate_needs_review {
+            if !opts.dry_run && should_quarantine_move(cfg.isolate_needs_review, transfer_mode) {
                 match quarantine_needs_review(fp, scan_dir, quarantine_cfg) {
                     Ok(Some(q_dst)) => {
                         q_dst_str = Some(q_dst.to_string_lossy().to_string());
@@ -808,7 +920,7 @@ pub fn run_auto_batch(
             "failed": report.failed_count,
             "events": report.events,
         });
-        if let Err(e) = send_webhook_notification(&cfg.webhook_url, &payload) {
+        if let Err(e) = send_webhook_notification_with_proxy(&cfg.webhook_url, &payload, &cfg.proxy) {
             report.warnings.push(e);
         }
     }
@@ -866,7 +978,8 @@ pub fn run_cli(action: CliAction) -> i32 {
                 let ready =
                     debouncer.poll_ready(&opts.target_dir, Instant::now(), quarantine_name);
                 if !ready.is_empty() {
-                    let report = run_auto_batch(&client, &opts.target_dir, &cfg, &opts);
+                    let report =
+                        run_auto_batch_for_entries(&client, &opts.target_dir, Some(&ready), &cfg, &opts);
                     println!(
                         "[Watch] 触发批处理: 放行 {}，隔离 {}，异常 {}",
                         report.approved_count, report.isolated_count, report.failed_count

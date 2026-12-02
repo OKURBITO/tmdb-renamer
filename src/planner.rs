@@ -7,7 +7,7 @@ use crate::parser_rules::{
     extract_sxe_numbers, find_item_collisions, has_explicit_tv_marker, has_tv_batch_hint,
     infer_merged_folder_seasons, is_child_season_or_special_folder, is_extra_rel_with_custom,
     is_media_filename, is_video_filename, path_key, reconcile_tv_episodes_with_ctx,
-    reconcile_with_episode_group, resolve_air_date_episodes, score_sequel_candidate,
+    reconcile_with_episode_group, resolve_air_date_episodes_with_opts, score_sequel_candidate,
     sequel_title_precheck, sync_episode_metadata_names, validate_all_plans, BuildPlanOptions,
     FolderPlan, ItemKind, PlanStatus, ReconcileContext, RenameItem,
 };
@@ -126,6 +126,7 @@ pub struct FinalizeTvOpts {
     pub has_folder_overrides: bool,
     pub append_ep_title: bool,
     pub append_season_name: bool,
+    pub keep_version_tag: bool,
     pub query: String,
     pub folder_name: String,
     pub year_hint: Option<String>,
@@ -274,6 +275,7 @@ fn resolve_plan_air_dates(
     show_title: &str,
     items: &mut Vec<RenameItem>,
     tv_meta: Option<&crate::tmdb_client::TvMeta>,
+    keep_version_tag: bool,
 ) {
     let mut seasons: Vec<i32> = tv_meta
         .map(|m| m.seasons.keys().copied().filter(|&s| s >= 0).collect())
@@ -284,9 +286,13 @@ fn resolve_plan_air_dates(
         seasons.push(1);
     }
     let old_items = std::mem::take(items);
-    let resolved = resolve_air_date_episodes(old_items, show_title, &seasons, |s| {
-        client.get_season_episode_details(tmdb_id, s)
-    });
+    let resolved = resolve_air_date_episodes_with_opts(
+        old_items,
+        show_title,
+        &seasons,
+        keep_version_tag,
+        |s| client.get_season_episode_details(tmdb_id, s),
+    );
     *items = resolved;
 }
 
@@ -375,7 +381,14 @@ pub fn finalize_tv_plan_items(
             }
         })
         .unwrap_or_else(|| opts.query.clone());
-    resolve_plan_air_dates(client, opts.tmdb_id, &show_base, items, tv_meta.as_ref());
+    resolve_plan_air_dates(
+        client,
+        opts.tmdb_id,
+        &show_base,
+        items,
+        tv_meta.as_ref(),
+        opts.keep_version_tag,
+    );
 
     let (local_seasons, local_eps_cnt) = collect_plan_seasons_and_ep_count(items);
     let r_ctx = ReconcileContext {
@@ -442,7 +455,14 @@ pub fn split_and_finalize_tv_plan(
     }
 
     let tv_meta = client.get_tv_meta(mp.tmdb_id).ok();
-    resolve_plan_air_dates(client, mp.tmdb_id, &mp.display_title, &mut mp.items, tv_meta.as_ref());
+    resolve_plan_air_dates(
+        client,
+        mp.tmdb_id,
+        &mp.display_title,
+        &mut mp.items,
+        tv_meta.as_ref(),
+        cfg.keep_version_tag,
+    );
     let (local_seasons, local_eps_cnt) = collect_plan_seasons_and_ep_count(&mp.items);
     let r_ctx = ReconcileContext {
         query: &mp.query,
@@ -687,6 +707,7 @@ pub fn split_and_finalize_tv_plan(
                                 has_folder_overrides: false,
                                 append_ep_title: cfg.append_ep_title,
                                 append_season_name: cfg.append_season_name,
+                                keep_version_tag: cfg.keep_version_tag,
                                 query: seq_plan.query.clone(),
                                 folder_name: seq_plan.folder_name.clone(),
                                 year_hint: seq_plan.year_hint.clone(),
@@ -1540,13 +1561,145 @@ fn process_scan_target(
     }
 }
 
+/// Collect scan targets strictly for an explicit subset of top-level paths inside `root_dir`
+/// (used by Watch mode so only stabilized ready entries are scanned without touching sibling downloads).
+pub fn collect_scan_targets_for_paths(
+    root_dir: &Path,
+    entries: &[PathBuf],
+    custom_extra_dirs: &[String],
+    custom_rules: &CustomRules,
+) -> Vec<ScanTarget> {
+    let mut targets: Vec<ScanTarget> = Vec::new();
+    let mut work_dirs: Vec<PathBuf> = Vec::new();
+    let mut loose_media: Vec<PathBuf> = Vec::new();
+
+    for p in entries {
+        if !p.exists() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            if !is_extra_rel_with_custom(&[name.to_string(), "x".to_string()], custom_extra_dirs) {
+                work_dirs.push(p.clone());
+            }
+        } else if p.is_file() && is_media_filename(name) {
+            loose_media.push(p.clone());
+        }
+    }
+    work_dirs.sort();
+    loose_media.sort();
+
+    for d in &work_dirs {
+        let fname = d
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let pre = apply_custom_text_rules(&fname, custom_rules);
+        let (query, year_hint, raw_type) = clean_query_name(&pre);
+        let guessed_type = resolve_dir_guessed_type(d, raw_type);
+        let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
+        targets.push(make_scan_target(
+            d.clone(),
+            vec![d.clone()],
+            Vec::new(),
+            root_dir.to_path_buf(),
+            fname.clone(),
+            &pre,
+            query,
+            year_hint,
+            guessed_type,
+            strict_tv,
+        ));
+    }
+
+    if !loose_media.is_empty() {
+        struct LooseGroup {
+            query: String,
+            year: Option<String>,
+            guessed_type: MediaTypePref,
+            strict_tv: bool,
+            rep_fn: String,
+            files: Vec<PathBuf>,
+        }
+        let mut loose_groups: BTreeMap<String, LooseGroup> = BTreeMap::new();
+        for fp in loose_media {
+            let fn_s = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let pre_fn = apply_custom_text_rules(fn_s, custom_rules);
+            let (q, yr, g) = clean_file_group_query(&pre_fn);
+            let is_strict = g == MediaTypePref::Tv && has_explicit_tv_marker(fn_s);
+            let gk = format!("{}|{}", q.to_lowercase(), yr.as_deref().unwrap_or(""));
+            let entry = loose_groups.entry(gk).or_insert_with(|| LooseGroup {
+                query: q,
+                year: yr,
+                guessed_type: g,
+                strict_tv: is_strict,
+                rep_fn: pre_fn,
+                files: Vec::new(),
+            });
+            if entry.guessed_type == MediaTypePref::Auto && g != MediaTypePref::Auto {
+                entry.guessed_type = g;
+            }
+            if is_strict {
+                entry.strict_tv = true;
+            }
+            entry.files.push(fp);
+        }
+        for (_k, lg) in loose_groups {
+            targets.push(make_scan_target(
+                root_dir.to_path_buf(),
+                Vec::new(),
+                lg.files,
+                root_dir.to_path_buf(),
+                lg.query.clone(),
+                &lg.rep_fn,
+                lg.query,
+                lg.year,
+                lg.guessed_type,
+                lg.strict_tv,
+            ));
+        }
+    }
+
+    targets
+}
+
+pub fn run_scan_pipeline_for_entries<F>(
+    client: &TMDBClient,
+    root_dir: &Path,
+    entries: &[PathBuf],
+    mtype_pref: MediaTypePref,
+    cfg: &PlanExecConfig<'_>,
+    on_progress: F,
+) -> (Vec<FolderPlan>, Vec<String>)
+where
+    F: FnMut(usize, usize) + Send,
+{
+    let custom_rules = cfg.custom_rules.cloned().unwrap_or_default();
+    let targets =
+        collect_scan_targets_for_paths(root_dir, entries, cfg.custom_extra_dirs, &custom_rules);
+    run_scan_targets_pipeline(
+        client,
+        root_dir,
+        ScanMode::Single,
+        targets,
+        false,
+        mtype_pref,
+        cfg,
+        on_progress,
+    )
+}
+
 pub fn run_scan_pipeline<F>(
     client: &TMDBClient,
     media_dir: &Path,
     mode: ScanMode,
     mtype_pref: MediaTypePref,
     cfg: &PlanExecConfig<'_>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> (Vec<FolderPlan>, Vec<String>)
 where
     F: FnMut(usize, usize) + Send,
@@ -1554,6 +1707,32 @@ where
     let custom_rules = cfg.custom_rules.cloned().unwrap_or_default();
     let (targets, auto_single_loose_candidate) =
         collect_scan_targets_with_rules(media_dir, mode, cfg.custom_extra_dirs, &custom_rules);
+    run_scan_targets_pipeline(
+        client,
+        media_dir,
+        mode,
+        targets,
+        auto_single_loose_candidate,
+        mtype_pref,
+        cfg,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan_targets_pipeline<F>(
+    client: &TMDBClient,
+    media_dir: &Path,
+    mode: ScanMode,
+    targets: Vec<ScanTarget>,
+    auto_single_loose_candidate: bool,
+    mtype_pref: MediaTypePref,
+    cfg: &PlanExecConfig<'_>,
+    mut on_progress: F,
+) -> (Vec<FolderPlan>, Vec<String>)
+where
+    F: FnMut(usize, usize) + Send,
+{
     let total = targets.len();
     let mut warnings: Vec<String> = Vec::new();
 
