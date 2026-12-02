@@ -465,12 +465,15 @@ pub fn validate_all_plans(plans: &mut [FolderPlan], check_disk: bool) {
         p.collisions = cols;
         if !p.collisions.is_empty() {
             if disk_hits == p.collisions.len() {
-                p.status = format!("⚠ 目标已存在 ({})", p.collisions.len());
+                p.status = super::PlanStatus::TargetExists(p.collisions.len());
             } else {
-                p.status = format!("⚠ 命名冲突 ({})", p.collisions.len());
+                p.status = super::PlanStatus::Collision(p.collisions.len());
             }
-        } else if p.status.starts_with('⚠') {
-            p.status = "就绪".to_string();
+        } else if matches!(
+            p.status,
+            super::PlanStatus::Collision(_) | super::PlanStatus::TargetExists(_)
+        ) {
+            p.status = super::PlanStatus::Ready;
         }
     }
 }

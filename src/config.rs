@@ -32,6 +32,47 @@ impl MediaTypePref {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaType {
+    #[default]
+    Tv,
+    Movie,
+}
+
+impl MediaType {
+    pub fn from_api_str(s: &str) -> Option<Self> {
+        match s {
+            "tv" => Some(Self::Tv),
+            "movie" => Some(Self::Movie),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tv => "tv",
+            Self::Movie => "movie",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Tv => "剧集",
+            Self::Movie => "电影",
+        }
+    }
+
+    pub fn is_movie(self) -> bool {
+        self == Self::Movie
+    }
+}
+
+impl std::fmt::Display for MediaType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TmdbIdTagMode {

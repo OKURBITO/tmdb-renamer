@@ -17,32 +17,84 @@ const EXTRA_FILE_TAGS: &[&str] = &[
 
 const COMMON_RESOLUTIONS: &[i32] = &[480, 576, 720, 1080, 1440, 2160, 4320];
 
+fn cn_digit(c: char) -> Option<i32> {
+    match c {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
 pub(crate) fn cn_num_to_i32(s: &str) -> Option<i32> {
     if let Ok(v) = s.parse::<i32>() {
         return Some(v);
     }
-    match s {
-        "一" => Some(1),
-        "二" => Some(2),
-        "三" => Some(3),
-        "四" => Some(4),
-        "五" => Some(5),
-        "六" => Some(6),
-        "七" => Some(7),
-        "八" => Some(8),
-        "九" => Some(9),
-        "十" => Some(10),
-        "十一" => Some(11),
-        "十二" => Some(12),
-        _ => None,
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return None;
     }
+    if chars.len() == 1 {
+        return match chars[0] {
+            '十' => Some(10),
+            c => cn_digit(c).filter(|&v| v > 0),
+        };
+    }
+    if let Some((left, right)) = s.split_once('百') {
+        let mut lchars = left.chars();
+        let hundreds = match (lchars.next(), lchars.next()) {
+            (Some(c), None) => cn_digit(c).filter(|&v| v > 0)?,
+            _ => return None,
+        };
+        if right.is_empty() {
+            return Some(hundreds * 100);
+        }
+        let rest_str = right.strip_prefix('零').or_else(|| right.strip_prefix('〇')).unwrap_or(right);
+        let rest = if let Some(rc) = rest_str.chars().next().filter(|_| rest_str.chars().count() == 1 && right.starts_with(['零', '〇'])) {
+            cn_digit(rc)?
+        } else {
+            cn_num_to_i32(rest_str)?
+        };
+        return Some(hundreds * 100 + rest);
+    }
+    if let Some((left, right)) = s.split_once('十') {
+        let tens = if left.is_empty() {
+            1
+        } else {
+            let mut lchars = left.chars();
+            match (lchars.next(), lchars.next()) {
+                (Some(c), None) => cn_digit(c).filter(|&v| v > 0)?,
+                _ => return None,
+            }
+        };
+        let ones = if right.is_empty() {
+            0
+        } else {
+            let mut rchars = right.chars();
+            match (rchars.next(), rchars.next()) {
+                (Some(c), None) => cn_digit(c)?,
+                _ => return None,
+            }
+        };
+        return Some(tens * 10 + ones);
+    }
+    None
 }
 
 pub fn detect_season_in_text(text: &str) -> Option<i32> {
     static RE_SEASON: OnceLock<Regex> = OnceLock::new();
     static RE_SHORT_S: OnceLock<Regex> = OnceLock::new();
     static RE_ORD_S: OnceLock<Regex> = OnceLock::new();
+    static RE_ORD_WORD_S: OnceLock<Regex> = OnceLock::new();
     static RE_CN_S: OnceLock<Regex> = OnceLock::new();
+    static RE_CN_KI: OnceLock<Regex> = OnceLock::new();
 
     let re_s = RE_SEASON.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[^A-Za-z])Season[\s._-]*0*(\d{1,2})(?:[^A-Za-z0-9]|$)").unwrap()
@@ -61,9 +113,33 @@ pub fn detect_season_in_text(text: &str) -> Option<i32> {
     if let Some(c) = re_ord.captures(text) {
         return c[1].parse().ok();
     }
-    let re_cn = RE_CN_S.get_or_init(|| Regex::new(r"第([一二三四五六七八九十\d]+)季").unwrap());
+    let re_ord_word = RE_ORD_WORD_S.get_or_init(|| {
+        Regex::new(r"(?i)\b(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth)[\s._-]+Season\b").unwrap()
+    });
+    if let Some(c) = re_ord_word.captures(text) {
+        return match c[1].to_ascii_lowercase().as_str() {
+            "first" => Some(1),
+            "second" => Some(2),
+            "third" => Some(3),
+            "fourth" => Some(4),
+            "fifth" => Some(5),
+            "sixth" => Some(6),
+            "seventh" => Some(7),
+            "eighth" => Some(8),
+            "ninth" => Some(9),
+            "tenth" => Some(10),
+            _ => None,
+        };
+    }
+    let re_cn = RE_CN_S.get_or_init(|| Regex::new(r"第([一二三四五六七八九十\d]+)[季期]").unwrap());
     if let Some(c) = re_cn.captures(text) {
-        return cn_num_to_i32(&c[1]);
+        return cn_num_to_i32(&c[1]).filter(|&v| (1..=99).contains(&v));
+    }
+    let re_ki = RE_CN_KI.get_or_init(|| {
+        Regex::new(r"(?:^|[\s._\-\[\]()（）])([一二三四五六七八九十]+|\d{1,2})期(?:[\s._\-\[\]()（）]|$)").unwrap()
+    });
+    if let Some(c) = re_ki.captures(text) {
+        return cn_num_to_i32(&c[1]).filter(|&v| (1..=99).contains(&v));
     }
     None
 }
@@ -136,11 +212,26 @@ pub fn is_child_season_or_special_folder(folder_name: &str, parent_name: &str) -
 
 pub fn detect_season(rel_parts: &[String], fname: &str, root_folder_name: &str) -> i32 {
     static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    static RE_X: OnceLock<Regex> = OnceLock::new();
+    static RE_FLAT_SP: OnceLock<Regex> = OnceLock::new();
+
     let re_sxe = RE_SXE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z])S0*(\d{1,2})E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
-            .unwrap()
+        Regex::new(
+            r"(?i)(?:^|[^A-Za-z])S0*(\d{1,2})[\s._-]?E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)",
+        )
+        .unwrap()
     });
     if let Some(c) = re_sxe.captures(fname) {
+        if let Ok(s) = c[1].parse::<i32>() {
+            return s;
+        }
+    }
+
+    let re_x = RE_X.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])0*(\d{1,2})x\d{2,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_x.captures(fname) {
         if let Ok(s) = c[1].parse::<i32>() {
             return s;
         }
@@ -151,85 +242,148 @@ pub fn detect_season(rel_parts: &[String], fname: &str, root_folder_name: &str) 
     } else {
         &[]
     };
-    for part in parent_parts.iter().map(|s| s.as_str()).chain(if root_folder_name.is_empty() {
-        None
-    } else {
-        Some(root_folder_name)
-    }) {
-        if let Some(s) = detect_season_in_text(part) {
-            return s;
-        }
+    for part in parent_parts
+        .iter()
+        .rev()
+        .map(|s| s.as_str())
+        .chain(if root_folder_name.is_empty() {
+            None
+        } else {
+            Some(root_folder_name)
+        })
+    {
         if is_special_folder_name(part) {
             return 0;
         }
+        if let Some(s) = detect_season_in_text(part) {
+            return s;
+        }
     }
+
+    let (stem, _) = split_media_ext(fname);
+    let re_flat_sp = RE_FLAT_SP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:SP\d{1,3}|OVA\d*|OAD\d*|OAV\d*)(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    if re_flat_sp.is_match(&stem) {
+        return 0;
+    }
+
     1
+}
+
+pub fn extract_sxe_numbers(fname: &str) -> Option<(i32, i32)> {
+    static RE_SXE_PAIR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SXE_PAIR
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])S0*(\d{1,2})[\s._-]?E(\d{1,4})(?:[^0-9]|$)").unwrap());
+    let caps = re.captures(fname)?;
+    Some((caps[1].parse().ok()?, caps[2].parse().ok()?))
 }
 
 /// Return true when filename itself contains an explicit `SxxExx` tag.
 pub fn has_explicit_sxe_season(fname: &str) -> bool {
     static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    static RE_X: OnceLock<Regex> = OnceLock::new();
     let re_sxe = RE_SXE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z])S0*\d{1,2}E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
+        Regex::new(
+            r"(?i)(?:^|[^A-Za-z])S0*\d{1,2}[\s._-]?E\d{1,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)",
+        )
+        .unwrap()
+    });
+    if re_sxe.is_match(fname) {
+        return true;
+    }
+    let re_x = RE_X.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])\d{1,2}x\d{2,4}(?:\.\d)?(?:v\d+)?(?:[^A-Za-z0-9]|$)")
             .unwrap()
     });
-    re_sxe.is_match(fname)
+    re_x.is_match(fname)
 }
 
-fn is_plausible_ep(ep_str: &str) -> bool {
+fn is_plausible_ep_with_res(ep_str: &str, allow_resolution: bool) -> bool {
     let head = ep_str.split('.').next().unwrap_or("");
     let val: i32 = match head.parse() {
         Ok(v) => v,
         Err(_) => return false,
     };
-    if (1900..=2099).contains(&val) {
+    if val <= 0 || val > 2200 || (1900..=2099).contains(&val) {
         return false;
     }
-    if COMMON_RESOLUTIONS.contains(&val) {
+    if COMMON_RESOLUTIONS.contains(&val) && (!allow_resolution || val > 1500) {
         return false;
     }
     true
 }
 
+fn is_plausible_ep(ep_str: &str) -> bool {
+    is_plausible_ep_with_res(ep_str, false)
+}
+
 pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
     static RE_SXE: OnceLock<Regex> = OnceLock::new();
+    static RE_X: OnceLock<Regex> = OnceLock::new();
     static RE_CN: OnceLock<Regex> = OnceLock::new();
     static RE_EP: OnceLock<Regex> = OnceLock::new();
     static RE_E2: OnceLock<Regex> = OnceLock::new();
     static RE_DASH: OnceLock<Regex> = OnceLock::new();
+    static RE_SP: OnceLock<Regex> = OnceLock::new();
     static RE_BRACKET: OnceLock<Regex> = OnceLock::new();
     static RE_TRAIL: OnceLock<Regex> = OnceLock::new();
     static RE_LEAD: OnceLock<Regex> = OnceLock::new();
 
     let (stem, _) = split_media_ext(fname);
 
-    let parse_valid_end = |s_str: &str, m2: Option<regex::Match<'_>>| -> Option<i32> {
-        let e2: i32 = m2?.as_str().parse().ok()?;
-        let e1: i32 = s_str.parse().ok()?;
-        if e2 > e1 && e2 - e1 <= 12 && is_plausible_ep(&e2.to_string()) {
-            Some(e2)
-        } else {
-            None
-        }
-    };
+    let parse_valid_end =
+        |s_str: &str, m2: Option<regex::Match<'_>>, allow_res: bool| -> Option<i32> {
+            let e2: i32 = m2?.as_str().parse().ok()?;
+            let e1: i32 = s_str.parse().ok()?;
+            if e2 > e1 && e2 - e1 <= 12 && is_plausible_ep_with_res(&e2.to_string(), allow_res) {
+                Some(e2)
+            } else {
+                None
+            }
+        };
 
-    // Supports S01E01, S01E01-E02, S01E01-02, and hyphenless S01E01E02
+    // Supports S01E01, S01 E01, S01E01-E02, S01E01-02, and hyphenless S01E01E02
     let re_sxe = RE_SXE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z])S\d{1,2}E(\d{1,4}(?:\.\d)?)(?:-?E(\d{1,4})|-(\d{1,4}))?(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
+        Regex::new(r"(?i)(?:^|[^A-Za-z])S\d{1,2}[\s._-]?E(\d{1,4}(?:\.\d)?)(?:-?E(\d{1,4})|-(\d{1,4}))?(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
     });
     if let Some(c) = re_sxe.captures(&stem) {
         let e1 = c[1].to_string();
-        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)));
+        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)), true);
         return (Some(e1), e2);
     }
 
-    let re_cn = RE_CN.get_or_init(|| Regex::new(r"第(\d{1,4}(?:\.\d)?)[话話集]").unwrap());
+    let re_x = RE_X.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^A-Za-z0-9])\d{1,2}x(\d{2,4}(?:\.\d)?)(?:-(\d{2,4}))?(?:v\d+)?(?:[^A-Za-z0-9]|$)",
+        )
+        .unwrap()
+    });
+    if let Some(c) = re_x.captures(&stem) {
+        let e1 = c[1].to_string();
+        let e2 = parse_valid_end(&e1, c.get(2), true);
+        return (Some(e1), e2);
+    }
+
+    let re_cn = RE_CN.get_or_init(|| {
+        Regex::new(r"第([〇零一二三四五六七八九十百]+|\d{1,4}(?:\.\d)?)[话話集回]").unwrap()
+    });
     if let Some(c) = re_cn.captures(&stem) {
-        return (Some(c[1].to_string()), None);
+        let raw = &c[1];
+        if raw.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+            return (Some(raw.to_string()), None);
+        }
+        if let Some(v) = cn_num_to_i32(raw) {
+            return (Some(v.to_string()), None);
+        }
     }
 
     let re_ep = RE_EP.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z])EP\.?\s*(\d{1,4}(?:\.\d)?)(?:v\d+)?(?:[^A-Za-z0-9]|$)").unwrap()
+        Regex::new(
+            r"(?i)(?:^|[^A-Za-z])(?:EP|Episode)\.?\s*(\d{1,4}(?:\.\d)?)(?:v\d+)?(?:[^A-Za-z0-9pPxXiI]|$)",
+        )
+        .unwrap()
     });
     if let Some(c) = re_ep.captures(&stem) {
         return (Some(c[1].to_string()), None);
@@ -240,7 +394,7 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
     });
     if let Some(c) = re_e2.captures(&stem) {
         let e1 = c[1].to_string();
-        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)));
+        let e2 = parse_valid_end(&e1, c.get(2).or_else(|| c.get(3)), true);
         return (Some(e1), e2);
     }
 
@@ -249,11 +403,19 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
             .unwrap()
     });
     if let Some(c) = re_dash.captures(&stem) {
-        if is_plausible_ep(&c[1]) {
+        if is_plausible_ep_with_res(&c[1], true) {
             let e1 = c[1].to_string();
-            let e2 = parse_valid_end(&e1, c.get(2));
+            let e2 = parse_valid_end(&e1, c.get(2), true);
             return (Some(e1), e2);
         }
+    }
+
+    let re_sp = RE_SP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:SP|OVA|OAD|OAV)[\s._-]*(\d{1,3}(?:\.\d)?)(?:v\d+)?(?:[^A-Za-z0-9]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_sp.captures(&stem) {
+        return (Some(c[1].to_string()), None);
     }
 
     let re_br = RE_BRACKET
@@ -265,7 +427,7 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
     }
 
     let re_tr = RE_TRAIL.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._-])(\d{2,3}(?:\.\d)?)(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
+        Regex::new(r"(?i)(?:^|[\s._-])(\d{2,4}(?:\.\d)?)(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
     });
     if let Some(c) = re_tr.captures(&stem) {
         if is_plausible_ep(&c[1]) {

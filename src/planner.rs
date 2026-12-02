@@ -1,19 +1,22 @@
-use crate::config::{MediaTypePref, ScanMode, TmdbIdTagMode};
+use crate::config::{MediaType, MediaTypePref, ScanMode, TmdbIdTagMode};
 use crate::parser_rules::{
     attach_episode_titles, attach_season_names, build_plan_items_with_opts,
     build_search_query_candidates, build_sequel_base_names, build_sequel_search_queries,
     clean_file_group_query, clean_query_name, dir_looks_like_single_movie, dir_looks_like_tv,
-    find_item_collisions, has_explicit_tv_marker, has_tv_batch_hint, infer_merged_folder_seasons,
-    is_child_season_or_special_folder, is_extra_rel_with_custom, is_media_filename, path_key,
-    reconcile_tv_episodes, score_sequel_candidate, sequel_title_precheck, validate_all_plans,
-    BuildPlanOptions, FolderPlan, ItemKind, RenameItem,
+    extract_sxe_numbers, find_item_collisions, has_explicit_tv_marker, has_tv_batch_hint,
+    infer_merged_folder_seasons, is_child_season_or_special_folder, is_extra_rel_with_custom,
+    is_media_filename, path_key, reconcile_tv_episodes, score_sequel_candidate,
+    sequel_title_precheck, sync_episode_metadata_names, validate_all_plans, BuildPlanOptions,
+    FolderPlan, ItemKind, PlanStatus, RenameItem,
 };
-use crate::tmdb_client::{sort_matches_by_year_hint, TMDBClient, TMDBMatch};
-use regex::Regex;
+use crate::tmdb_client::{
+    score_and_rank_matches, MatchConfidence, TMDBClient, TMDBMatch,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct PlanExecConfig<'a> {
@@ -60,7 +63,7 @@ pub struct ScanTarget {
     pub query: String,
     pub query_candidates: Vec<String>,
     pub year_hint: Option<String>,
-    pub guessed_type: String,
+    pub guessed_type: MediaTypePref,
     pub strict_tv: bool,
 }
 
@@ -71,22 +74,9 @@ pub fn should_reconcile_tv(items: &[RenameItem]) -> bool {
         if it.kind == ItemKind::Main {
             main_count += 1;
             if let Some(bn) = it.dst.file_name().and_then(|s| s.to_str()) {
-                let bytes = bn.as_bytes();
-                for (pos, _) in bn.match_indices('E') {
-                    if pos >= 3
-                        && bytes[pos - 3] == b'S'
-                        && bytes[pos - 2].is_ascii_digit()
-                        && bytes[pos - 1].is_ascii_digit()
-                    {
-                        let digits: String = bn[pos + 1..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect();
-                        if let Ok(ep_num) = digits.parse::<i32>() {
-                            if ep_num > 12 {
-                                return true;
-                            }
-                        }
+                if let Some((_, ep_num)) = extract_sxe_numbers(bn) {
+                    if ep_num > 12 {
+                        return true;
                     }
                 }
             }
@@ -111,17 +101,57 @@ pub fn should_reconcile_tv(items: &[RenameItem]) -> bool {
     main_count > 12
 }
 
-pub fn resolve_dir_guessed_type(dir: &Path, guessed_type: String) -> String {
-    if guessed_type != "auto" {
+pub fn resolve_dir_guessed_type(dir: &Path, guessed_type: MediaTypePref) -> MediaTypePref {
+    if guessed_type != MediaTypePref::Auto {
         return guessed_type;
     }
     let fname = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if dir_looks_like_tv(dir) || has_tv_batch_hint(fname) {
-        "tv".to_string()
+        MediaTypePref::Tv
     } else if dir_looks_like_single_movie(dir, fname) {
-        "movie".to_string()
+        MediaTypePref::Movie
     } else {
         guessed_type
+    }
+}
+
+fn apply_tv_title_and_season_labels(
+    client: &TMDBClient,
+    items: &mut Vec<RenameItem>,
+    collisions: &mut Vec<String>,
+    tmdb_id: i64,
+    append_ep_title: bool,
+    append_season_name: bool,
+    warns: &mut Vec<String>,
+) {
+    if append_ep_title {
+        let old_items = std::mem::take(items);
+        let (new_items, new_cols, w) = attach_episode_titles(
+            old_items,
+            |tid, s| client.get_season_episodes(tid, s),
+            tmdb_id,
+        );
+        *items = new_items;
+        *collisions = new_cols;
+        if let Some(msg) = w {
+            warns.push(msg);
+        }
+    }
+    if append_season_name {
+        let old_items = std::mem::take(items);
+        let (new_items, new_cols, w) = attach_season_names(
+            old_items,
+            |tid| client.get_seasons_names(tid),
+            tmdb_id,
+        );
+        *items = new_items;
+        *collisions = new_cols;
+        if let Some(msg) = w {
+            warns.push(msg);
+        }
+    }
+    if sync_episode_metadata_names(items) {
+        *collisions = find_item_collisions(items);
     }
 }
 
@@ -152,32 +182,15 @@ pub fn finalize_tv_plan_items(
             warns.push(msg);
         }
     }
-    if opts.append_ep_title {
-        let old_items = std::mem::take(items);
-        let (new_items, new_cols, w) = attach_episode_titles(
-            old_items,
-            |tid, s| client.get_season_episodes(tid, s),
-            opts.tmdb_id,
-        );
-        *items = new_items;
-        *collisions = new_cols;
-        if let Some(msg) = w {
-            warns.push(msg);
-        }
-    }
-    if opts.append_season_name {
-        let old_items = std::mem::take(items);
-        let (new_items, new_cols, w) = attach_season_names(
-            old_items,
-            |tid| client.get_seasons_names(tid),
-            opts.tmdb_id,
-        );
-        *items = new_items;
-        *collisions = new_cols;
-        if let Some(msg) = w {
-            warns.push(msg);
-        }
-    }
+    apply_tv_title_and_season_labels(
+        client,
+        items,
+        collisions,
+        opts.tmdb_id,
+        opts.append_ep_title,
+        opts.append_season_name,
+        &mut warns,
+    );
     if warns.is_empty() {
         None
     } else {
@@ -191,9 +204,7 @@ pub fn split_and_finalize_tv_plan(
     cfg: &PlanExecConfig<'_>,
     warnings: &mut Vec<String>,
 ) -> Vec<FolderPlan> {
-    static RE_TOK: OnceLock<Regex> = OnceLock::new();
-
-    if mp.tmdb_id == 0 || mp.media_type != "tv" || mp.items.is_empty() {
+    if mp.tmdb_id == 0 || mp.media_type != MediaType::Tv || mp.items.is_empty() {
         return vec![mp];
     }
 
@@ -222,21 +233,16 @@ pub fn split_and_finalize_tv_plan(
         if let Ok(meta) = client.get_tv_meta(mp.tmdb_id) {
             let tmdb_seasons: HashSet<i32> = meta.seasons.keys().copied().filter(|&k| k > 0).collect();
             if !tmdb_seasons.is_empty() {
-                let re_tok = RE_TOK.get_or_init(|| Regex::new(r"S(\d{2})E(\d{2,4})").unwrap());
                 let mut item_season: Vec<Option<i32>> = vec![None; mp.items.len()];
                 let mut unmatched: BTreeMap<i32, Vec<(usize, i32)>> = BTreeMap::new();
 
                 for (idx, it) in mp.items.iter().enumerate() {
                     if it.kind == ItemKind::Main {
                         if let Some(bn) = it.dst.file_name().and_then(|s| s.to_str()) {
-                            if let Some(c) = re_tok.captures(bn) {
-                                if let (Ok(sn), Ok(epn)) =
-                                    (c[1].parse::<i32>(), c[2].parse::<i32>())
-                                {
-                                    item_season[idx] = Some(sn);
-                                    if sn >= 2 && !tmdb_seasons.contains(&sn) {
-                                        unmatched.entry(sn).or_default().push((idx, epn));
-                                    }
+                            if let Some((sn, epn)) = extract_sxe_numbers(bn) {
+                                item_season[idx] = Some(sn);
+                                if sn >= 2 && !tmdb_seasons.contains(&sn) {
+                                    unmatched.entry(sn).or_default().push((idx, epn));
                                 }
                             }
                         }
@@ -252,7 +258,6 @@ pub fn split_and_finalize_tv_plan(
                     ]);
                     let mut used_ids: HashSet<i64> = HashSet::from([mp.tmdb_id]);
                     let mut min_year: Option<i32> = meta.year.trim().parse::<i32>().ok();
-                    let mut search_cache: HashMap<String, Vec<TMDBMatch>> = HashMap::new();
                     let mut won_splits: Vec<(i32, TMDBMatch, Vec<usize>)> = Vec::new();
 
                     for (s_num, pairs) in unmatched {
@@ -274,16 +279,8 @@ pub fn split_and_finalize_tv_plan(
                         let mut checked_ids: HashSet<i64> = HashSet::new();
 
                         for q in queries {
-                            let results = if let Some(cached) = search_cache.get(&q) {
-                                cached.clone()
-                            } else {
-                                match client.search(&q, "tv", None) {
-                                    Ok(list) => {
-                                        search_cache.insert(q.clone(), list.clone());
-                                        list
-                                    }
-                                    Err(_) => continue,
-                                }
+                            let Ok(results) = client.search(&q, MediaTypePref::Tv, None) else {
+                                continue;
                             };
 
                             for cand in results {
@@ -383,14 +380,14 @@ pub fn split_and_finalize_tv_plan(
                                     } else {
                                         Some(win.year.clone())
                                     },
-                                    media_type: "tv".to_string(),
+                                    media_type: MediaType::Tv,
                                     display_title: win.display_name(),
                                     tmdb_id: win.tmdb_id,
                                     season_override: Some(1),
                                     folder_season_overrides: BTreeMap::new(),
                                     items: Vec::new(),
                                     collisions: Vec::new(),
-                                    status: String::new(),
+                                    status: PlanStatus::default(),
                                     executed: false,
                                 }
                             } else {
@@ -410,14 +407,14 @@ pub fn split_and_finalize_tv_plan(
                                     } else {
                                         Some(win.year.clone())
                                     },
-                                    media_type: "tv".to_string(),
+                                    media_type: MediaType::Tv,
                                     display_title: win.display_name(),
                                     tmdb_id: win.tmdb_id,
                                     season_override: Some(1),
                                     folder_season_overrides: BTreeMap::new(),
                                     items: Vec::new(),
                                     collisions: Vec::new(),
-                                    status: String::new(),
+                                    status: PlanStatus::default(),
                                     executed: false,
                                 }
                             };
@@ -436,13 +433,11 @@ pub fn split_and_finalize_tv_plan(
                             {
                                 warnings.push(format!("{}: {}", seq_plan.display_title, w));
                             }
-                            seq_plan.status = if !scols.is_empty() {
-                                format!("⚠ 命名冲突 ({})", scols.len())
-                            } else if si.is_empty() {
-                                "⚠ 未识别到媒体文件".to_string()
-                            } else {
-                                "就绪 (独立续作)".to_string()
-                            };
+                            seq_plan.status = PlanStatus::from_counts(
+                                scols.len(),
+                                si.is_empty(),
+                                PlanStatus::ReadyIndependentSequel,
+                            );
                             seq_plan.items = si;
                             seq_plan.collisions = scols;
                             out_splits.push(seq_plan);
@@ -490,36 +485,23 @@ pub fn split_and_finalize_tv_plan(
     }
 
     if !mp.items.is_empty() {
-        if cfg.append_ep_title {
-            let old_items = std::mem::take(&mut mp.items);
-            let (new_items, new_cols, w) = attach_episode_titles(
-                old_items,
-                |tid, s| client.get_season_episodes(tid, s),
-                mp.tmdb_id,
-            );
-            mp.items = new_items;
-            mp.collisions = new_cols;
-            if let Some(msg) = w {
-                warnings.push(format!("{}: {}", mp.display_title, msg));
-            }
-        }
-        if cfg.append_season_name {
-            let old_items = std::mem::take(&mut mp.items);
-            let (new_items, new_cols, w) = attach_season_names(
-                old_items,
-                |tid| client.get_seasons_names(tid),
-                mp.tmdb_id,
-            );
-            mp.items = new_items;
-            mp.collisions = new_cols;
-            if let Some(msg) = w {
-                warnings.push(format!("{}: {}", mp.display_title, msg));
-            }
+        let mut label_warns = Vec::new();
+        apply_tv_title_and_season_labels(
+            client,
+            &mut mp.items,
+            &mut mp.collisions,
+            mp.tmdb_id,
+            cfg.append_ep_title,
+            cfg.append_season_name,
+            &mut label_warns,
+        );
+        for msg in label_warns {
+            warnings.push(format!("{}: {}", mp.display_title, msg));
         }
         if !mp.collisions.is_empty() {
-            mp.status = format!("⚠ 命名冲突 ({})", mp.collisions.len());
-        } else if mp.status.starts_with("⚠ 未识别到媒体文件") {
-            mp.status = "就绪".to_string();
+            mp.status = PlanStatus::Collision(mp.collisions.len());
+        } else if mp.status.is_no_media_files() {
+            mp.status = PlanStatus::Ready;
         }
     }
 
@@ -541,7 +523,7 @@ fn make_scan_target(
     raw_for_candidates: &str,
     query: String,
     year_hint: Option<String>,
-    guessed_type: String,
+    guessed_type: MediaTypePref,
     strict_tv: bool,
 ) -> ScanTarget {
     let query_candidates = build_search_query_candidates(raw_for_candidates, &query);
@@ -576,7 +558,7 @@ pub fn collect_scan_targets(
                 .to_string();
             let (query, year_hint, raw_type) = clean_query_name(&fname);
             let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
-            let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+            let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
             let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
             targets.push(make_scan_target(
                 media_dir.to_path_buf(),
@@ -613,7 +595,7 @@ pub fn collect_scan_targets(
                 }
                 let (query, year_hint, raw_type) = clean_query_name(&fname);
                 let guessed_type = resolve_dir_guessed_type(&d, raw_type);
-                let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+                let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                 targets.push(make_scan_target(
                     d.clone(),
                     vec![d],
@@ -676,7 +658,7 @@ pub fn collect_scan_targets(
                     .to_string();
                 let (query, year_hint, raw_type) = clean_query_name(&fname);
                 let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
-                let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+                let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                 let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                 targets.push(make_scan_target(
                     media_dir.to_path_buf(),
@@ -699,7 +681,7 @@ pub fn collect_scan_targets(
                         .to_string();
                     let (query, year_hint, raw_type) = clean_query_name(&fname);
                     let guessed_type = resolve_dir_guessed_type(d, raw_type);
-                    let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+                    let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                     targets.push(make_scan_target(
                         d.clone(),
                         vec![d.clone()],
@@ -721,8 +703,8 @@ pub fn collect_scan_targets(
                         .unwrap_or("")
                         .to_string();
                     let (query, year_hint, raw_type) = clean_query_name(&fname);
-                    let guessed_type = if raw_type == "auto" {
-                        "tv".to_string()
+                    let guessed_type = if raw_type == MediaTypePref::Auto {
+                        MediaTypePref::Tv
                     } else {
                         raw_type
                     };
@@ -743,7 +725,7 @@ pub fn collect_scan_targets(
                     struct LooseGroup {
                         query: String,
                         year: Option<String>,
-                        guessed_type: String,
+                        guessed_type: MediaTypePref,
                         strict_tv: bool,
                         rep_fn: String,
                         files: Vec<PathBuf>,
@@ -752,17 +734,17 @@ pub fn collect_scan_targets(
                     for fp in loose_media {
                         let fn_s = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
                         let (q, yr, g) = clean_file_group_query(fn_s);
-                        let is_strict = g == "tv" && has_explicit_tv_marker(fn_s);
+                        let is_strict = g == MediaTypePref::Tv && has_explicit_tv_marker(fn_s);
                         let gk = format!("{}|{}", q.to_lowercase(), yr.as_deref().unwrap_or(""));
                         let entry = loose_groups.entry(gk).or_insert_with(|| LooseGroup {
                             query: q,
                             year: yr,
-                            guessed_type: g.clone(),
+                            guessed_type: g,
                             strict_tv: is_strict,
                             rep_fn: fn_s.to_string(),
                             files: Vec::new(),
                         });
-                        if entry.guessed_type == "auto" && g != "auto" {
+                        if entry.guessed_type == MediaTypePref::Auto && g != MediaTypePref::Auto {
                             entry.guessed_type = g;
                         }
                         if is_strict {
@@ -814,7 +796,7 @@ where
     let mut tv_groups: HashMap<i64, Vec<FolderPlan>> = HashMap::new();
     let mut tv_order: Vec<i64> = Vec::new();
     for fp in plans {
-        if fp.tmdb_id != 0 && fp.media_type == "tv" {
+        if fp.tmdb_id != 0 && fp.media_type == MediaType::Tv {
             if !tv_groups.contains_key(&fp.tmdb_id) {
                 tv_order.push(fp.tmdb_id);
             }
@@ -863,14 +845,14 @@ where
             folder_name: joined_name,
             query: first.query.clone(),
             year_hint: first.year_hint.clone(),
-            media_type: "tv".to_string(),
+            media_type: MediaType::Tv,
             display_title: first.display_title.clone(),
             tmdb_id: tid,
             season_override: None,
             folder_season_overrides: BTreeMap::new(),
             items: Vec::new(),
             collisions: Vec::new(),
-            status: String::new(),
+            status: PlanStatus::default(),
             executed: false,
         };
         let (mut items, mut cols) = build_plan_items_with_opts(&merged, &build_opts_tv);
@@ -897,13 +879,11 @@ where
             }
         }
 
-        merged.status = if !cols.is_empty() {
-            format!("⚠ 命名冲突 ({})", cols.len())
-        } else if items.is_empty() {
-            "⚠ 未识别到媒体文件".to_string()
-        } else {
-            "就绪 (已合并多季)".to_string()
-        };
+        merged.status = PlanStatus::from_counts(
+            cols.len(),
+            items.is_empty(),
+            PlanStatus::ReadyMergedSeasons,
+        );
         merged.items = items;
         merged.collisions = cols;
         merged_plans.push(merged);
@@ -953,24 +933,173 @@ where
                 }
             }
 
-            let build_opts_lift = cfg.build_opts(only.media_type != "tv");
+            let build_opts_lift = cfg.build_opts(only.media_type != MediaType::Tv);
             let (lifted_items, lifted_cols) =
                 build_plan_items_with_opts(only, &build_opts_lift);
             only.items = lifted_items;
             only.collisions = lifted_cols;
-            only.status = if !only.collisions.is_empty() {
-                format!("⚠ 命名冲突 ({})", only.collisions.len())
-            } else if only.items.is_empty() {
-                "⚠ 未识别到媒体文件".to_string()
-            } else if all_subfolders_covered {
-                "就绪 (已合并多季)".to_string()
-            } else {
-                "就绪".to_string()
-            };
+            only.status = PlanStatus::from_counts(
+                only.collisions.len(),
+                only.items.is_empty(),
+                if all_subfolders_covered {
+                    PlanStatus::ReadyMergedSeasons
+                } else {
+                    PlanStatus::Ready
+                },
+            );
         }
     }
 
     merged_plans
+}
+
+fn process_scan_target(
+    client: &TMDBClient,
+    tgt: ScanTarget,
+    mtype_pref: MediaTypePref,
+    cfg: &PlanExecConfig<'_>,
+) -> FolderPlan {
+    let qtype = if mtype_pref == MediaTypePref::Auto {
+        tgt.guessed_type
+    } else {
+        mtype_pref
+    };
+    let preferred_type = match qtype {
+        MediaTypePref::Tv => Some(MediaType::Tv),
+        MediaTypePref::Movie => Some(MediaType::Movie),
+        MediaTypePref::Auto => None,
+    };
+
+    let cands: &[String] = if tgt.query_candidates.is_empty() {
+        std::slice::from_ref(&tgt.query)
+    } else {
+        &tgt.query_candidates
+    };
+
+    let search_res = (|| -> Result<(Vec<TMDBMatch>, MatchConfidence), String> {
+        let strict_tv = mtype_pref == MediaTypePref::Tv
+            || (mtype_pref == MediaTypePref::Auto && tgt.strict_tv);
+
+        // Pass 1: try all query candidates with preferred type and year_hint
+        for cq in cands {
+            let mut m = client.search(cq, qtype, tgt.year_hint.as_deref())?;
+            if !m.is_empty() {
+                let conf = score_and_rank_matches(
+                    &mut m,
+                    cands,
+                    tgt.year_hint.as_deref(),
+                    preferred_type,
+                );
+                return Ok((m, conf));
+            }
+        }
+        // Pass 2: if year_hint was set and Pass 1 missed, retry all candidates without year restriction
+        if tgt.year_hint.is_some() {
+            for cq in cands {
+                let mut m = client.search(cq, qtype, None)?;
+                if !m.is_empty() {
+                    let conf = score_and_rank_matches(
+                        &mut m,
+                        cands,
+                        tgt.year_hint.as_deref(),
+                        preferred_type,
+                    );
+                    return Ok((m, conf));
+                }
+            }
+        }
+        // Pass 3: fall back to Auto (multi) only when not locked to strict TV
+        if qtype != MediaTypePref::Auto && !strict_tv {
+            for cq in cands {
+                let mut m = client.search(cq, MediaTypePref::Auto, tgt.year_hint.as_deref())?;
+                if m.is_empty() && tgt.year_hint.is_some() {
+                    m = client.search(cq, MediaTypePref::Auto, None)?;
+                }
+                if !m.is_empty() {
+                    let conf = score_and_rank_matches(
+                        &mut m,
+                        cands,
+                        tgt.year_hint.as_deref(),
+                        preferred_type,
+                    );
+                    return Ok((m, conf));
+                }
+            }
+        }
+        Ok((Vec::new(), MatchConfidence::Low))
+    })();
+
+    match search_res {
+        Err(ex) => FolderPlan {
+            src_dir: tgt.src_dir,
+            src_dirs: tgt.src_dirs,
+            src_files: tgt.src_files,
+            target_parent_dir: tgt.target_parent_dir,
+            folder_name: tgt.folder_name.clone(),
+            query: tgt.query,
+            year_hint: tgt.year_hint,
+            media_type: MediaType::Tv,
+            display_title: tgt.folder_name,
+            tmdb_id: 0,
+            season_override: None,
+            folder_season_overrides: BTreeMap::new(),
+            items: Vec::new(),
+            collisions: Vec::new(),
+            status: PlanStatus::RequestError(ex),
+            executed: false,
+        },
+        Ok((matches, conf)) if !matches.is_empty() => {
+            let best = &matches[0];
+            let display = best.display_name();
+            let mut fp = FolderPlan {
+                src_dir: tgt.src_dir,
+                src_dirs: tgt.src_dirs,
+                src_files: tgt.src_files,
+                target_parent_dir: tgt.target_parent_dir,
+                folder_name: tgt.folder_name,
+                query: tgt.query,
+                year_hint: tgt.year_hint,
+                media_type: best.media_type,
+                display_title: display,
+                tmdb_id: best.tmdb_id,
+                season_override: None,
+                folder_season_overrides: BTreeMap::new(),
+                items: Vec::new(),
+                collisions: Vec::new(),
+                status: PlanStatus::default(),
+                executed: false,
+            };
+            let build_opts = cfg.build_opts(best.media_type != MediaType::Tv || best.tmdb_id == 0);
+            let (items, cols) = build_plan_items_with_opts(&fp, &build_opts);
+            let default_ready = if conf == MatchConfidence::Low {
+                PlanStatus::DoubtfulMatch
+            } else {
+                PlanStatus::Ready
+            };
+            fp.status = PlanStatus::from_counts(cols.len(), items.is_empty(), default_ready);
+            fp.items = items;
+            fp.collisions = cols;
+            fp
+        }
+        Ok(_) => FolderPlan {
+            src_dir: tgt.src_dir,
+            src_dirs: tgt.src_dirs,
+            src_files: tgt.src_files,
+            target_parent_dir: tgt.target_parent_dir,
+            folder_name: tgt.folder_name.clone(),
+            query: tgt.query,
+            year_hint: tgt.year_hint,
+            media_type: MediaType::Tv,
+            display_title: tgt.folder_name,
+            tmdb_id: 0,
+            season_override: None,
+            folder_season_overrides: BTreeMap::new(),
+            items: Vec::new(),
+            collisions: Vec::new(),
+            status: PlanStatus::Unmatched,
+            executed: false,
+        },
+    }
 }
 
 pub fn run_scan_pipeline<F>(
@@ -982,143 +1111,58 @@ pub fn run_scan_pipeline<F>(
     mut on_progress: F,
 ) -> (Vec<FolderPlan>, Vec<String>)
 where
-    F: FnMut(usize, usize),
+    F: FnMut(usize, usize) + Send,
 {
-    let (mut targets, auto_single_loose_candidate) =
+    let (targets, auto_single_loose_candidate) =
         collect_scan_targets(media_dir, mode, cfg.custom_extra_dirs);
     let total = targets.len();
-    let mut plans: Vec<FolderPlan> = Vec::with_capacity(total);
     let mut warnings: Vec<String> = Vec::new();
 
-    for (idx, tgt) in targets.drain(..).enumerate() {
-        let qtype = if mtype_pref == MediaTypePref::Auto {
-            tgt.guessed_type.as_str()
-        } else {
-            mtype_pref.as_str()
-        };
-
-        let search_res = (|| -> Result<Vec<TMDBMatch>, String> {
-            let strict_tv =
-                mtype_pref == MediaTypePref::Tv || (mtype_pref == MediaTypePref::Auto && tgt.strict_tv);
-            let cands: &[String] = if tgt.query_candidates.is_empty() {
-                std::slice::from_ref(&tgt.query)
-            } else {
-                &tgt.query_candidates
-            };
-
-            // Pass 1: try all query candidates with preferred type and year_hint
-            for cq in cands {
-                let mut m = client.search(cq, qtype, tgt.year_hint.as_deref())?;
-                sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
-                if !m.is_empty() {
-                    return Ok(m);
-                }
-            }
-            // Pass 2: if year_hint was set and Pass 1 missed, retry all candidates without year restriction
-            if tgt.year_hint.is_some() {
-                for cq in cands {
-                    let mut m = client.search(cq, qtype, None)?;
-                    sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
-                    if !m.is_empty() {
-                        return Ok(m);
-                    }
-                }
-            }
-            // Pass 3: fall back to "auto" (multi) only when not locked to strict TV
-            if qtype != "auto" && !strict_tv {
-                for cq in cands {
-                    let mut m = client.search(cq, "auto", tgt.year_hint.as_deref())?;
-                    if m.is_empty() && tgt.year_hint.is_some() {
-                        m = client.search(cq, "auto", None)?;
-                    }
-                    sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
-                    if !m.is_empty() {
-                        return Ok(m);
-                    }
-                }
-            }
-            Ok(Vec::new())
-        })();
-
-        match search_res {
-            Err(ex) => {
-                plans.push(FolderPlan {
-                    src_dir: tgt.src_dir,
-                    src_dirs: tgt.src_dirs,
-                    src_files: tgt.src_files,
-                    target_parent_dir: tgt.target_parent_dir,
-                    folder_name: tgt.folder_name.clone(),
-                    query: tgt.query,
-                    year_hint: tgt.year_hint,
-                    media_type: "tv".to_string(),
-                    display_title: tgt.folder_name,
-                    tmdb_id: 0,
-                    season_override: None,
-                    folder_season_overrides: BTreeMap::new(),
-                    items: Vec::new(),
-                    collisions: Vec::new(),
-                    status: format!("请求出错: {}", ex),
-                    executed: false,
-                });
-            }
-            Ok(matches) if !matches.is_empty() => {
-                let best = &matches[0];
-                let display = best.display_name();
-                let mut fp = FolderPlan {
-                    src_dir: tgt.src_dir,
-                    src_dirs: tgt.src_dirs,
-                    src_files: tgt.src_files,
-                    target_parent_dir: tgt.target_parent_dir,
-                    folder_name: tgt.folder_name,
-                    query: tgt.query,
-                    year_hint: tgt.year_hint,
-                    media_type: best.media_type.clone(),
-                    display_title: display,
-                    tmdb_id: best.tmdb_id,
-                    season_override: None,
-                    folder_season_overrides: BTreeMap::new(),
-                    items: Vec::new(),
-                    collisions: Vec::new(),
-                    status: String::new(),
-                    executed: false,
-                };
-                let build_opts = cfg.build_opts(best.media_type != "tv" || best.tmdb_id == 0);
-                let (items, cols) = build_plan_items_with_opts(&fp, &build_opts);
-                fp.status = if !cols.is_empty() {
-                    format!("⚠ 命名冲突 ({})", cols.len())
-                } else if items.is_empty() {
-                    "⚠ 未识别到媒体文件".to_string()
-                } else {
-                    "就绪".to_string()
-                };
-                fp.items = items;
-                fp.collisions = cols;
-                plans.push(fp);
-            }
-            Ok(_) => {
-                plans.push(FolderPlan {
-                    src_dir: tgt.src_dir,
-                    src_dirs: tgt.src_dirs,
-                    src_files: tgt.src_files,
-                    target_parent_dir: tgt.target_parent_dir,
-                    folder_name: tgt.folder_name.clone(),
-                    query: tgt.query,
-                    year_hint: tgt.year_hint,
-                    media_type: "tv".to_string(),
-                    display_title: tgt.folder_name,
-                    tmdb_id: 0,
-                    season_override: None,
-                    folder_season_overrides: BTreeMap::new(),
-                    items: Vec::new(),
-                    collisions: Vec::new(),
-                    status: "未匹配（双击手搜）".to_string(),
-                    executed: false,
-                });
-            }
+    let plans: Vec<FolderPlan> = if total <= 1 {
+        let mut out = Vec::with_capacity(total);
+        for (idx, tgt) in targets.into_iter().enumerate() {
+            out.push(process_scan_target(client, tgt, mtype_pref, cfg));
+            on_progress(idx + 1, total);
         }
+        out
+    } else {
+        const SCAN_WORKERS: usize = 4;
+        let worker_count = SCAN_WORKERS.min(total);
+        let target_slots: Vec<Mutex<Option<ScanTarget>>> =
+            targets.into_iter().map(|t| Mutex::new(Some(t))).collect();
+        let result_slots: Vec<Mutex<Option<FolderPlan>>> =
+            (0..total).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let progress_lock = Mutex::new(&mut on_progress);
 
-        on_progress(idx + 1, total);
-    }
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    let Some(tgt) = target_slots[i].lock().ok().and_then(|mut g| g.take()) else {
+                        continue;
+                    };
+                    let fp = process_scan_target(client, tgt, mtype_pref, cfg);
+                    if let Ok(mut g) = result_slots[i].lock() {
+                        *g = Some(fp);
+                    }
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(mut cb) = progress_lock.lock() {
+                        (*cb)(done, total);
+                    }
+                });
+            }
+        });
+
+        result_slots
+            .into_iter()
+            .filter_map(|slot| slot.into_inner().ok().flatten())
+            .collect()
+    };
 
     let merged_plans = merge_and_lift_tv_plans(
         plans,
@@ -1133,7 +1177,7 @@ where
 
     let mut finalized_plans: Vec<FolderPlan> = Vec::with_capacity(merged_plans.len());
     for mp in merged_plans {
-        if mp.tmdb_id != 0 && mp.media_type == "tv" && !mp.items.is_empty() {
+        if mp.tmdb_id != 0 && mp.media_type == MediaType::Tv && !mp.items.is_empty() {
             finalized_plans.extend(split_and_finalize_tv_plan(
                 client,
                 mp,
@@ -1152,6 +1196,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmdb_client::sort_matches_by_year_hint;
 
     #[test]
     fn test_merge_and_lift_preserves_folder_season_overrides() {
@@ -1180,14 +1225,14 @@ mod tests {
             folder_name: "Saki".into(),
             query: "Saki".into(),
             year_hint: None,
-            media_type: "tv".into(),
+            media_type: MediaType::Tv,
             display_title: "天才麻将少女 (2009)".into(),
             tmdb_id: 29884,
             season_override: None,
             folder_season_overrides: BTreeMap::new(),
             items: Vec::new(),
             collisions: Vec::new(),
-            status: String::new(),
+            status: PlanStatus::default(),
             executed: false,
         };
         let fp2 = FolderPlan {
@@ -1198,14 +1243,14 @@ mod tests {
             folder_name: "Saki Zenkoku Hen".into(),
             query: "Saki Zenkoku Hen".into(),
             year_hint: None,
-            media_type: "tv".into(),
+            media_type: MediaType::Tv,
             display_title: "天才麻将少女 (2009)".into(),
             tmdb_id: 29884,
             season_override: None,
             folder_season_overrides: BTreeMap::new(),
             items: Vec::new(),
             collisions: Vec::new(),
-            status: String::new(),
+            status: PlanStatus::default(),
             executed: false,
         };
 
@@ -1249,7 +1294,7 @@ mod tests {
         let mut list = vec![
             TMDBMatch {
                 tmdb_id: 1,
-                media_type: "tv".into(),
+                media_type: MediaType::Tv,
                 title: "Show 1995".into(),
                 original_title: String::new(),
                 year: "1995".into(),
@@ -1257,7 +1302,7 @@ mod tests {
             },
             TMDBMatch {
                 tmdb_id: 2,
-                media_type: "tv".into(),
+                media_type: MediaType::Tv,
                 title: "Show 2024".into(),
                 original_title: String::new(),
                 year: "2024".into(),
@@ -1265,7 +1310,7 @@ mod tests {
             },
             TMDBMatch {
                 tmdb_id: 3,
-                media_type: "tv".into(),
+                media_type: MediaType::Tv,
                 title: "Show 2023".into(),
                 original_title: String::new(),
                 year: "2023".into(),

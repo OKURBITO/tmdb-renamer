@@ -6,19 +6,21 @@ mod sequel;
 
 pub use episode::{
     detect_season, detect_season_in_text, extract_episode, extract_episode_range, extract_part_tag,
-    extract_version_tag, fmt_episode, has_explicit_sxe_season, is_child_season_or_special_folder,
-    is_extra_rel, is_extra_rel_with_custom, is_special_folder_name,
+    extract_sxe_numbers, extract_version_tag, fmt_episode, has_explicit_sxe_season,
+    is_child_season_or_special_folder, is_extra_rel, is_extra_rel_with_custom,
+    is_special_folder_name,
 };
 pub use fs_ops::{
-    append_rename_history, load_last_rename_batch, pop_last_rename_batch,
+    append_rename_history, execute_chained_moves, load_last_rename_batch, pop_last_rename_batch,
     prune_empty_ancestors_below, prune_empty_dirs, prune_empty_undo_dirs, safe_move,
     RenameBatchRecord,
 };
 pub use query::{
     build_search_query_candidates, clean_file_group_query, clean_query_name,
     dir_looks_like_single_movie, dir_looks_like_tv, has_explicit_tv_marker, has_tv_batch_hint,
-    is_media_filename, is_plausible_release_year, norm_path_str, path_key, sanitize_filename,
-    split_ext_pair, split_media_ext, METADATA_EXT, SUB_EXT, VIDEO_EXT,
+    is_media_filename, is_plausible_release_year, is_video_filename, norm_path_str, path_key,
+    sanitize_filename, split_ext_pair, split_media_ext, strip_year_suffix, METADATA_EXT, SUB_EXT,
+    VIDEO_EXT,
 };
 pub use reconcile::{
     attach_episode_titles, attach_season_names, find_collision_map, find_item_collisions,
@@ -29,11 +31,9 @@ pub use sequel::{
     score_sequel_candidate, sequel_title_precheck,
 };
 
-use crate::config::TmdbIdTagMode;
-use regex::Regex;
+use crate::config::{MediaType, TmdbIdTagMode};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 use episode::extract_movie_part;
@@ -62,6 +62,83 @@ pub struct RenameItem {
     pub kind: ItemKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PlanStatus {
+    #[default]
+    Ready,
+    ReadySeason(i32),
+    ReadySubdirSeasons,
+    ReadyMergedSeasons,
+    ReadyIndependentSequel,
+    DoubtfulMatch,
+    NoMediaFiles,
+    Unmatched,
+    Collision(usize),
+    TargetExists(usize),
+    RequestError(String),
+    PartialFailure(usize),
+    Completed,
+}
+
+impl PlanStatus {
+    pub fn from_counts(cols_len: usize, items_empty: bool, default_ready: Self) -> Self {
+        if cols_len > 0 {
+            Self::Collision(cols_len)
+        } else if items_empty {
+            Self::NoMediaFiles
+        } else {
+            default_ready
+        }
+    }
+
+    pub fn is_doubtful(&self) -> bool {
+        matches!(self, Self::DoubtfulMatch)
+    }
+
+    pub fn is_unmatched(&self) -> bool {
+        matches!(self, Self::Unmatched)
+    }
+
+    pub fn is_no_media_files(&self) -> bool {
+        matches!(self, Self::NoMediaFiles)
+    }
+
+    pub fn is_danger(&self) -> bool {
+        matches!(
+            self,
+            Self::Collision(_) | Self::TargetExists(_) | Self::RequestError(_) | Self::PartialFailure(_)
+        )
+    }
+
+    pub fn is_warning(&self) -> bool {
+        matches!(self, Self::DoubtfulMatch | Self::NoMediaFiles | Self::Unmatched)
+    }
+
+    pub fn is_issue(&self) -> bool {
+        self.is_danger() || self.is_warning()
+    }
+}
+
+impl std::fmt::Display for PlanStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready => f.write_str("就绪"),
+            Self::ReadySeason(s) => write!(f, "就绪 (指定 S{:02})", s),
+            Self::ReadySubdirSeasons => f.write_str("就绪 (已按子目录指定季)"),
+            Self::ReadyMergedSeasons => f.write_str("就绪 (已合并多季)"),
+            Self::ReadyIndependentSequel => f.write_str("就绪 (独立续作)"),
+            Self::DoubtfulMatch => f.write_str("⚠ 匹配存疑 (请核对)"),
+            Self::NoMediaFiles => f.write_str("⚠ 未识别到媒体文件"),
+            Self::Unmatched => f.write_str("未匹配（双击手搜）"),
+            Self::Collision(n) => write!(f, "⚠ 命名冲突 ({})", n),
+            Self::TargetExists(n) => write!(f, "⚠ 目标已存在 ({})", n),
+            Self::RequestError(e) => write!(f, "请求出错: {}", e),
+            Self::PartialFailure(n) => write!(f, "⚠ 部分失败 ({})", n),
+            Self::Completed => f.write_str("已完成"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FolderPlan {
     pub src_dir: PathBuf,
@@ -71,14 +148,14 @@ pub struct FolderPlan {
     pub folder_name: String,
     pub query: String,
     pub year_hint: Option<String>,
-    pub media_type: String, // "tv" or "movie"
+    pub media_type: MediaType,
     pub display_title: String,
     pub tmdb_id: i64,
     pub season_override: Option<i32>,
     pub folder_season_overrides: BTreeMap<String, Option<i32>>,
     pub items: Vec<RenameItem>,
     pub collisions: Vec<String>,
-    pub status: String,
+    pub status: PlanStatus,
     pub executed: bool,
 }
 
@@ -130,7 +207,7 @@ pub fn build_multi_folder_items(
     src_dirs: &[PathBuf],
     target_parent_dir: &Path,
     target_folder_name: &str,
-    media_type: &str,
+    media_type: MediaType,
     archive_extras: bool,
     extras_root_dir: Option<&Path>,
     season_override: Option<i32>,
@@ -172,7 +249,7 @@ pub fn build_plan_items_with_opts(
         &plan.src_files,
         &plan.target_parent_dir,
         target_name,
-        &plan.media_type,
+        plan.media_type,
         plan.tmdb_id,
         plan.season_override,
         &plan.folder_season_overrides,
@@ -207,12 +284,12 @@ fn resolve_metadata_dst(
     rel: &Path,
     parts: &[String],
     fname: &str,
-    media_type: &str,
+    media_type: MediaType,
     multi_src: bool,
     src_folder_name: &str,
     folder_override: Option<i32>,
 ) -> PathBuf {
-    if fname.eq_ignore_ascii_case("tvshow.nfo") || media_type == "movie" {
+    if fname.eq_ignore_ascii_case("tvshow.nfo") || media_type == MediaType::Movie {
         return base_dst_root.join(rel);
     }
     if parts.len() > 1 {
@@ -303,16 +380,14 @@ fn build_items_core(
     src_files: &[PathBuf],
     target_parent_dir: &Path,
     target_folder_name: &str,
-    media_type: &str,
+    media_type: MediaType,
     tmdb_id: i64,
     season_override: Option<i32>,
     folder_season_overrides: &BTreeMap<String, Option<i32>>,
     opts: &BuildPlanOptions<'_>,
 ) -> (Vec<RenameItem>, Vec<String>) {
-    static RE_YEAR_SUFFIX: OnceLock<Regex> = OnceLock::new();
     let safe_base_folder = sanitize_filename(target_folder_name, 160);
-    let re_yr = RE_YEAR_SUFFIX.get_or_init(|| Regex::new(r"\s*\(\d{4}\)$").unwrap());
-    let base_title = re_yr.replace(&safe_base_folder, "").trim().to_string();
+    let base_title = strip_year_suffix(&safe_base_folder);
 
     let safe_folder = if tmdb_id != 0 {
         match opts.id_tag_mode {
@@ -427,14 +502,13 @@ fn build_items_core(
                     &src_folder_name,
                     eff_override,
                 );
-                // Keep untouched in place when path already matches destination; otherwise migrate along with renamed folder
-                if path_key(&src_path) != path_key(&meta_dst) {
-                    items.push(RenameItem {
-                        src: src_path,
-                        dst: meta_dst,
-                        kind: ItemKind::Metadata,
-                    });
-                }
+                // Keep all non-extra metadata temporarily so episode-level sidecars (.nfo / -thumb)
+                // can still be paired and renamed when a video changes stem inside the same folder.
+                items.push(RenameItem {
+                    src: src_path,
+                    dst: meta_dst,
+                    kind: ItemKind::Metadata,
+                });
                 continue;
             }
             if opts.archive_extras {
@@ -457,7 +531,7 @@ fn build_items_core(
             String::new()
         };
 
-        if media_type == "movie" {
+        if media_type == MediaType::Movie {
             let part_suffix = extract_movie_part(&stem);
             raw_movies.push(RawMovieItem {
                 src_path,
@@ -512,6 +586,16 @@ fn build_items_core(
     }
 
     if !raw_movies.is_empty() {
+        let distinct_parts: HashSet<String> = raw_movies
+            .iter()
+            .filter(|m| !m.is_sub && !m.part_suffix.is_empty())
+            .map(|m| m.part_suffix.clone())
+            .collect();
+        if distinct_parts.len() < 2 {
+            for m in &mut raw_movies {
+                m.part_suffix.clear();
+            }
+        }
         let movie_slots: Vec<(String, &Path, &str, bool)> = raw_movies
             .iter()
             .map(|m| (m.part_suffix.clone(), m.src_path.as_path(), m.ver_suffix.as_str(), m.is_sub))
@@ -603,6 +687,9 @@ fn build_items_core(
         }
     }
 
+    sync_episode_metadata_names(&mut items);
+    items.retain(|it| it.kind != ItemKind::Metadata || path_key(&it.src) != path_key(&it.dst));
+
     items.sort_by(|a, b| {
         (a.kind.sort_rank(), a.dst.to_string_lossy().to_string())
             .cmp(&(b.kind.sort_rank(), b.dst.to_string_lossy().to_string()))
@@ -610,6 +697,77 @@ fn build_items_core(
 
     let cols = find_item_collisions(&items);
     (items, cols)
+}
+
+/// Sync per-episode metadata sidecars (`.nfo`, `-thumb.*`, `<video_stem>.*`) to match their
+/// paired `Main` video's destination directory and renamed stem. Returns true if any item changed.
+pub fn sync_episode_metadata_names(items: &mut [RenameItem]) -> bool {
+    let mut video_map: HashMap<(String, String), (PathBuf, String)> = HashMap::new();
+    for it in items.iter() {
+        if it.kind != ItemKind::Main {
+            continue;
+        }
+        let src_fname = match it.src.file_name().and_then(|s| s.to_str()) {
+            Some(s) if is_video_filename(s) => s,
+            _ => continue,
+        };
+        let src_dir_k = it.src.parent().map(path_key).unwrap_or_default();
+        let (src_stem, _) = split_ext_pair(src_fname);
+        let dst_dir = match it.dst.parent() {
+            Some(p) => p.to_path_buf(),
+            None => continue,
+        };
+        let dst_fname = match it.dst.file_name().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        let (dst_stem, _) = split_ext_pair(dst_fname);
+        if !src_stem.is_empty() && !dst_stem.is_empty() {
+            video_map
+                .entry((src_dir_k, src_stem.to_lowercase()))
+                .or_insert_with(|| (dst_dir, dst_stem.to_string()));
+        }
+    }
+    if video_map.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for it in items.iter_mut() {
+        if it.kind != ItemKind::Metadata {
+            continue;
+        }
+        let meta_fname = match it.src.file_name().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        let src_dir_k = it.src.parent().map(path_key).unwrap_or_default();
+        let (meta_stem, meta_ext) = split_ext_pair(meta_fname);
+        if meta_ext.is_empty() {
+            continue;
+        }
+        let meta_stem_lower = meta_stem.to_lowercase();
+        let matched = if let Some(target) = video_map.get(&(src_dir_k.clone(), meta_stem_lower.clone())) {
+            Some((target, ""))
+        } else if meta_stem.len() > 6 && meta_stem_lower.ends_with("-thumb") {
+            let base = &meta_stem_lower[..meta_stem_lower.len() - 6];
+            let orig_suffix = &meta_stem[meta_stem.len() - 6..];
+            video_map
+                .get(&(src_dir_k, base.to_string()))
+                .map(|target| (target, orig_suffix))
+        } else {
+            None
+        };
+
+        if let Some(((dst_dir, dst_video_stem), suffix)) = matched {
+            let new_dst = dst_dir.join(format!("{}{}{}", dst_video_stem, suffix, meta_ext));
+            if path_key(&it.dst) != path_key(&new_dst) {
+                it.dst = new_dst;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Infer unique season assignments when merged folders share `Season 01` with distinct TMDB season episode counts.

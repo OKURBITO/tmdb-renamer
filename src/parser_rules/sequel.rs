@@ -1,3 +1,4 @@
+use crate::config::MediaType;
 use crate::tmdb_client::TMDBMatch;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -249,7 +250,7 @@ pub fn sequel_title_precheck(
     target_s: i32,
     min_year: Option<i32>,
 ) -> Option<(bool, i32)> {
-    if cand.media_type != "tv" {
+    if cand.media_type != MediaType::Tv {
         return None;
     }
 

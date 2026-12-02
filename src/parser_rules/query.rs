@@ -1,11 +1,10 @@
+use crate::config::MediaTypePref;
 use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::episode::{
-    detect_season_in_text, extract_episode_range, is_special_folder_name,
-};
+use super::episode::{detect_season_in_text, extract_episode_range};
 
 pub const VIDEO_EXT: &[&str] = &[".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv"];
 pub const SUB_EXT: &[&str] = &[
@@ -180,7 +179,7 @@ fn unwrap_or_strip_leading_groups(input: &str) -> String {
     s
 }
 
-pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
+pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaTypePref) {
     static RE_MOVIE_WORD: OnceLock<Regex> = OnceLock::new();
     static RE_BRACKET_YEAR: OnceLock<Regex> = OnceLock::new();
     static RE_PLAIN_YEAR: OnceLock<Regex> = OnceLock::new();
@@ -204,9 +203,9 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
             || orig_lower.contains("gekijouban")
             || re_movie.is_match(orig))
     {
-        "movie".to_string()
+        MediaTypePref::Movie
     } else {
-        "auto".to_string()
+        MediaTypePref::Auto
     };
 
     let re_byr = RE_BRACKET_YEAR
@@ -220,10 +219,20 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
         .map(|m| m.as_str().to_string())
         .filter(|s| s.parse::<i32>().map(is_plausible_release_year).unwrap_or(false));
 
-    let plain_yr = re_pyr
-        .captures_iter(orig)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-        .find(|s| s.parse::<i32>().map(is_plausible_release_year).unwrap_or(false));
+    let mut plain_yr: Option<String> = None;
+    let mut pyr_pos = 0usize;
+    while pyr_pos < orig.len() {
+        let Some(caps) = re_pyr.captures_at(orig, pyr_pos) else {
+            break;
+        };
+        let Some(m) = caps.get(1) else {
+            break;
+        };
+        if m.as_str().parse::<i32>().map(is_plausible_release_year).unwrap_or(false) {
+            plain_yr = Some(m.as_str().to_string());
+        }
+        pyr_pos = m.end();
+    }
 
     let year = bracket_yr.clone().or(plain_yr);
 
@@ -239,7 +248,7 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
         r"字幕|全\d+[集回期话]|简日双语|简繁日?内封|简繁外挂|简繁内嵌|简繁|简体内嵌|繁体内嵌|内封|招募|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
         r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|更多资源|防失联|公众号|\d{1,2}月新番|",
         r"tmdbid\s*=|tmdb\s*-|",
-        r"\bCHS\b|\bCHT\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
+        r"\bCHS\b|\bCHT\b|\bJPSC\b|\bJPTC\b|\bCHSJP\b|\bCHTJP\b|\bSC\b|\bTC\b|\bJAP\b|\bJPN\b|\bENG\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
         r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|VOSTFR|SUBFRENCH",
         r")"
     );
@@ -311,15 +320,16 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
     }
     s = dot_cleaned;
 
+    static RE_CJK_ATTACH_CUT: OnceLock<Regex> = OnceLock::new();
     let re_scut = RE_SEASON_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s+(?:",
             r"S\d{1,2}(?:[-~]S?\d{1,2})?(?:E\d{1,4})?|",
-            r"EP?\d{1,4}(?:\s*[-~]\s*(?:EP?)?\d{1,4})?|",
+            r"(?:EP|Episode)\.?\s*\d{1,4}(?:\s*[-~]\s*(?:EP?)?\d{1,4})?|E\d{1,4}(?:\s*[-~]\s*E?\d{1,4})?|",
             r"Season\s*\d{1,2}(?:\b|[^0-9A-Za-z]|$)|\d{1,2}(?:st|nd|rd|th)\s+Season\b|",
-            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季部]|",
-            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季部]|",
-            r"全[一二三四五六七八九十\d]+[季部]|",
+            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季期部]|",
+            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季期部]|",
+            r"全[一二三四五六七八九十\d]+[季期部]|",
             r"TV\s*\+",
             r").*$"
         ))
@@ -331,7 +341,7 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
             r"(?:2160p|1080p|720p|480p|4K|UHD|IMAX)(?:[^A-Za-z0-9]|$)|",
             r"(?:BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WEBRip|HDRip|DVDRip|Remux|BD|",
             r"HEVC|x265|x264|H265|H264|AV1|AVC|(?:10|8)-?bit|Ma10p|Hi10p|HDR|HDR10|DV|DoVi|",
-            r"FLAC|Opus|AAC|DTS|DTS-HD|TrueHD|AC3|DDP\d?|LPCM|CRF\d+|TVA|\d{2,3}fps|",
+            r"FLAC|Opus[\s._-]*\d+(?:\.\d)?|AAC|DTS|DTS-HD|TrueHD|AC3|DDP\d?|LPCM|CRF\d+|TVA|\d{2,3}fps|",
             r"KOREAN|JAPANESE|GERMAN|FRENCH|SPANISH|ITALIAN|CANTONESE|MANDARIN|CHINESE|MULTi|",
             r"REPACK|PROPER|REMASTERED|EXTENDED|UNRATED|THEATRICAL|DIRECTORS?[\s.]?CUT|CRITERION|CC|",
             r"Black\s+and\s+Chrome\s+Edition|",
@@ -345,15 +355,30 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
         ))
         .unwrap()
     });
+    let re_cjk_cut = RE_CJK_ATTACH_CUT.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)([\p{Han}])(?:",
+            r"第[一二三四五六七八九十\d]+[季期部]|",
+            r"4K|2160p|1080p|720p|480p|UHD|IMAX|BD|HDR|HD(?:国语|粤语|中字|高清|修复版?)|",
+            r"杜比视界|臻彩(?:MAX)?|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|纯净版|高清修复|全\s*\d+\s*[集回期话]|全集",
+            r").*$"
+        ))
+        .unwrap()
+    });
     let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"(?:\s+|-)((?:19|20)\d{2})\s*$").unwrap());
     let re_tgrp = RE_TRAIL_GROUP.get_or_init(|| Regex::new(r"\s+-[A-Za-z0-9_]+$").unwrap());
 
     s = re_scut.replace(&s, "").to_string();
     s = re_tcut.replace(&s, "").to_string();
+    s = re_cjk_cut.replace(&s, "$1").to_string();
     if let Some(c) = re_tyr.captures(&s) {
         let yr_num = c[1].parse::<i32>().unwrap_or(0);
         let prefix_len = c.get(0).map(|m| s[..m.start()].trim().chars().count()).unwrap_or(0);
-        if prefix_len >= 4 && is_plausible_release_year(yr_num) {
+        let matches_detected_year = bracket_yr
+            .as_deref()
+            .map(|by| by == &c[1])
+            .unwrap_or_else(|| year.as_deref() == Some(&c[1]) || year.is_none());
+        if prefix_len >= 4 && is_plausible_release_year(yr_num) && matches_detected_year {
             s = re_tyr.replace(&s, "").to_string();
         }
     }
@@ -506,7 +531,7 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
 }
 
 /// Extract a normalized work query from an individual loose filename by stripping episode/part/subtitle markers.
-pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, String) {
+pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, MediaTypePref) {
     static RE_STRIP_DASH_EP: OnceLock<Regex> = OnceLock::new();
     static RE_STRIP_EP_TAG: OnceLock<Regex> = OnceLock::new();
     static RE_STRIP_BR_EP: OnceLock<Regex> = OnceLock::new();
@@ -519,7 +544,16 @@ pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, String) {
         Regex::new(r"(?i)\s-\s\d{1,4}(?:\.\d)?(?:-?E?\d{1,4})?(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
     });
     let re_ep = RE_STRIP_EP_TAG.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}(?:\.\d)?(?:-?E?\d{1,4})?|EP?\.?\s*\d{1,4}(?:\.\d)?|第\d{1,4}(?:\.\d)?[话話集])(?:v\d+)?(?:[\s._\-\[\(].*)?$").unwrap()
+        Regex::new(concat!(
+            r"(?i)(?:^|[\s._-])(?:",
+            r"S\d{1,2}[\s._-]?E\d{1,4}(?:\.\d)?(?:-?E?\d{1,4})?|",
+            r"\d{1,2}x\d{2,4}(?:\.\d)?(?:-?\d{2,4})?|",
+            r"(?:(?:EP|Episode)\.?\s*|E)\d{1,4}(?:\.\d)?|",
+            r"第(?:[〇零一二三四五六七八九十百]+|\d{1,4}(?:\.\d)?)[话話集回]|",
+            r"(?:SP|OVA|OAD|OAV)[\s._-]*\d{1,3}",
+            r")(?:v\d+)?(?:[\s._\-\[\(].*)?$",
+        ))
+        .unwrap()
     });
     let re_br = RE_STRIP_BR_EP.get_or_init(|| {
         Regex::new(r"(?i)[\[【](?:\d{1,4}(?:\.\d)?(?:v\d+)?|OVA|SP\d*|OAD)[\]】]").unwrap()
@@ -533,14 +567,21 @@ pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, String) {
     stem = re_br.replace_all(&stem, " ").to_string();
     stem = re_part.replace_all(&stem, " ").to_string();
     let (q, yr, mut guessed) = clean_query_name(&stem);
-    if guessed == "auto" {
+    if guessed == MediaTypePref::Auto {
         if tv_marked || has_ep_num {
-            guessed = "tv".to_string();
+            guessed = MediaTypePref::Tv;
         } else {
-            guessed = "movie".to_string();
+            guessed = MediaTypePref::Movie;
         }
     }
     (q, yr, guessed)
+}
+
+/// Remove trailing release year tag ` (YYYY)` from a sanitized folder title.
+pub fn strip_year_suffix(s: &str) -> String {
+    static RE_YEAR_SUFFIX: OnceLock<Regex> = OnceLock::new();
+    let re = RE_YEAR_SUFFIX.get_or_init(|| Regex::new(r"\s*\(\d{4}\)$").unwrap());
+    re.replace(s, "").trim().to_string()
 }
 
 pub fn is_video_filename(fname: &str) -> bool {
@@ -597,7 +638,7 @@ pub fn dir_looks_like_tv(dir: &Path) -> bool {
             continue;
         }
         if p.is_dir() {
-            if detect_season_in_text(name).is_some() || is_special_folder_name(name) {
+            if detect_season_in_text(name).is_some() {
                 return true;
             }
             subdirs.push(p);

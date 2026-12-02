@@ -1,0 +1,550 @@
+use eframe::egui::{self, Margin, RichText, Rounding, Stroke};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use super::theme::{pill_badge, primary_btn, segment_btn, segment_btn_resp, toggle_pill, Palette};
+use super::win_shell::parse_custom_extra_dirs;
+use super::RenamerApp;
+use tmdb_renamer::config::{MediaType, TmdbIdTagMode};
+use tmdb_renamer::parser_rules::norm_path_str;
+use tmdb_renamer::tmdb_client::TMDBMatch;
+
+pub struct UndoConfirmModal {
+    pub timestamp: u64,
+    pub moves: Vec<(PathBuf, PathBuf)>,
+}
+
+pub struct ManualModal {
+    pub idx: usize,
+    pub query: String,
+    pub season_override: Option<i32>,
+    pub season_input: i32,
+    pub subfolders: Vec<(String, String)>, // (display_name, path_key)
+    pub folder_season_overrides: BTreeMap<String, Option<i32>>,
+    pub folder_season_inputs: BTreeMap<String, i32>,
+    pub current_match: Option<TMDBMatch>,
+    pub searching: bool,
+    pub matches: Vec<TMDBMatch>,
+    pub error: Option<String>,
+}
+
+pub struct ConflictModal {
+    pub title: String,
+    pub content: String,
+    pub copied_tip: bool,
+}
+
+pub fn render_all_modals(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    render_settings_modal(app, ctx, pal);
+    render_conflict_modal(app, ctx, pal);
+    render_manual_modal(app, ctx, pal);
+    render_confirm_exec_modal(app, ctx, pal);
+    render_undo_confirm_modal(app, ctx, pal);
+    render_popup_modal(app, ctx, pal);
+}
+
+fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    if !app.show_settings {
+        return;
+    }
+    let mut close_settings = false;
+    let mut test_conn_clicked = false;
+    egui::Window::new("⚙ 全局设置")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(640.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(RichText::new("TMDB 鉴权与网络").strong().size(13.0).color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TMDB Key").color(pal.text_secondary).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.cfg.api_key)
+                        .password(!app.show_api_key)
+                        .hint_text("输入 API Key (v3) 或 Read Access Token (Bearer v4)")
+                        .desired_width(340.0),
+                );
+                let eye = if app.show_api_key { "隐藏" } else { "显示" };
+                if ui.button(eye).clicked() {
+                    app.show_api_key = !app.show_api_key;
+                }
+                if ui.add_enabled(!app.busy, egui::Button::new("测试连接")).clicked() {
+                    test_conn_clicked = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("网络代理").color(pal.text_secondary).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.cfg.proxy)
+                        .hint_text("可选，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+                        .desired_width(ui.available_width().max(260.0)),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("特典归档与自定义目录").strong().size(13.0).color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                toggle_pill(ui, &mut app.cfg.archive_extras, "归档非正片特典", pal);
+                ui.add_enabled(
+                    app.cfg.archive_extras,
+                    egui::TextEdit::singleline(&mut app.cfg.extras_dir)
+                        .hint_text("CDs / PV / NCOP / Scans 归档路径")
+                        .desired_width((ui.available_width() - 88.0).max(200.0)),
+                );
+                if ui
+                    .add_enabled(!app.busy && app.cfg.archive_extras, egui::Button::new("选择..."))
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new().set_title("选择特典归档目录").pick_folder() {
+                        app.cfg.extras_dir =
+                            norm_path_str(&p.to_string_lossy()).to_string_lossy().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("自定义特典目录名").color(pal.text_secondary).size(12.5))
+                    .on_hover_text("逗号或换行分隔，识别为非正片特典文件夹（例如：SPs, Menus, 映像特典）");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut app.custom_extra_dirs_text)
+                            .hint_text("逗号分隔额外特典文件夹名，如: SPs, 映像特典, Menus")
+                            .desired_width(ui.available_width().max(260.0)),
+                    )
+                    .changed()
+                {
+                    app.cfg.custom_extra_dirs = parse_custom_extra_dirs(&app.custom_extra_dirs_text);
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("命名规范与元数据规则").strong().size(13.0).color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                toggle_pill(ui, &mut app.cfg.append_season_name, "Season 后追加季名", pal)
+                    .on_hover_text(
+                        "提示：飞牛影视 / Kodi / Emby 兼容良好；Plex 及部分版本 Jellyfin 严格依赖纯 Season 01 目录名，开启前请按媒体库类型权衡。",
+                    );
+                toggle_pill(ui, &mut app.cfg.append_ep_title, "SxxExx 后追加单集标题", pal);
+                toggle_pill(ui, &mut app.cfg.keep_version_tag, "保留多版本后缀", pal)
+                    .on_hover_text(
+                        "同一集或同一部电影存在 2 个及以上视频版本（如 1080p 与 2160p HDR）时保留「 - 版本标签」共存；单版本作品会自动省略后缀，确保无版本外挂字幕正常匹配。",
+                    );
+                toggle_pill(ui, &mut app.cfg.ignore_metadata_files, "保留已有元数据 (.nfo/海报)", pal)
+                    .on_hover_text(
+                        "开启后保留 .nfo / 本地海报图片（如 poster.jpg、tvshow.nfo），单集 .nfo 与 -thumb 缩略图会同步跟随剧集重命名；Scans/CDs 内图集仍归入特典。",
+                    );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("目录 ID 标签").color(pal.text_secondary).size(12.5));
+                for (val, lbl, tip) in [
+                    (TmdbIdTagMode::None, "无", "主目录名仅保留「剧名 (年份)」"),
+                    (TmdbIdTagMode::Emby, "[tmdbid=]", "主目录追加 [tmdbid=12345]（Emby / Jellyfin / 飞牛推荐，防止二次误刮削）"),
+                    (TmdbIdTagMode::Plex, "{tmdb-}", "主目录追加 {tmdb-12345}（Plex 官方精确匹配语法）"),
+                ] {
+                    if segment_btn_resp(ui, app.cfg.id_tag_mode == val, lbl, pal)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        app.cfg.id_tag_mode = val;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                toggle_pill(ui, &mut app.cfg.auto_scan_on_drop, "拖入文件夹后自动开始扫描", pal)
+                    .on_hover_text("开启后，将文件夹拖进窗口时自动开始扫描并匹配 TMDB（需已配置 TMDB Key）");
+            });
+
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_btn(ui, true, "保存并关闭", pal.accent) {
+                    close_settings = true;
+                }
+            });
+        });
+    if test_conn_clicked {
+        app.cfg.custom_extra_dirs = parse_custom_extra_dirs(&app.custom_extra_dirs_text);
+        app.start_test_conn(ctx.clone());
+    }
+    if close_settings {
+        app.cfg.custom_extra_dirs = parse_custom_extra_dirs(&app.custom_extra_dirs_text);
+        app.cfg.save();
+        app.show_settings = false;
+    }
+}
+
+fn render_conflict_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    let mut close_conflict = false;
+    if let Some(cm) = &mut app.conflict_modal {
+        egui::Window::new(&cm.title)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([840.0, 500.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::both().max_height(400.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut cm.content.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_btn(ui, true, "复制全部冲突详情", pal.accent) {
+                        ctx.copy_text(cm.content.clone());
+                        cm.copied_tip = true;
+                    }
+                    if cm.copied_tip {
+                        pill_badge(ui, "已复制到剪贴板", pal.success, pal.success_soft);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            close_conflict = true;
+                        }
+                    });
+                });
+            });
+    }
+    if close_conflict {
+        app.conflict_modal = None;
+    }
+}
+
+fn render_manual_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    let mut trigger_search = false;
+    let mut chosen = None;
+    let mut close_modal = false;
+
+    if let Some(modal) = &mut app.manual_modal {
+        egui::Window::new("手动修正匹配 / 指定 Season")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(660.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_subtle)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("目标 Season").strong().size(12.5).color(pal.text_primary));
+                            if segment_btn(ui, modal.season_override.is_none(), "自动识别", pal) {
+                                modal.season_override = None;
+                            }
+                            if segment_btn(ui, modal.season_override.is_some(), "手动指定", pal) {
+                                modal.season_override = Some(modal.season_input.clamp(0, 99));
+                            }
+                            for s in 0..=5 {
+                                if segment_btn(ui, modal.season_override == Some(s), &format!("S{:02}", s), pal) {
+                                    modal.season_input = s;
+                                    modal.season_override = Some(s);
+                                }
+                            }
+                            let dv = ui.add(
+                                egui::DragValue::new(&mut modal.season_input)
+                                    .range(0..=99)
+                                    .prefix("Season "),
+                            );
+                            if dv.changed() {
+                                modal.season_input = modal.season_input.clamp(0, 99);
+                                modal.season_override = Some(modal.season_input);
+                            }
+                        });
+                        if modal.subfolders.len() > 1 {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("合并条目包含多个子目录（可分别指定 Season）：")
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                            egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                                for (d_name, fk) in &modal.subfolders {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(d_name).size(12.0).color(pal.text_primary));
+                                        let cur_ov = modal.folder_season_overrides.get(fk).and_then(|o| *o);
+                                        if segment_btn(ui, cur_ov.is_none(), "自动", pal) {
+                                            modal.folder_season_overrides.remove(fk);
+                                        }
+                                        for s in 0..=4 {
+                                            if segment_btn(ui, cur_ov == Some(s), &format!("S{:02}", s), pal) {
+                                                modal.folder_season_overrides.insert(fk.clone(), Some(s));
+                                                modal.folder_season_inputs.insert(fk.clone(), s);
+                                            }
+                                        }
+                                        let val = modal.folder_season_inputs.entry(fk.clone()).or_insert(1);
+                                        let fdv = ui.add(egui::DragValue::new(val).range(0..=99).prefix("S"));
+                                        if fdv.changed() {
+                                            *val = (*val).clamp(0, 99);
+                                            modal.folder_season_overrides.insert(fk.clone(), Some(*val));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        if let Some(cur) = &modal.current_match {
+                            if cur.media_type == MediaType::Tv {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let lbl = if !modal.folder_season_overrides.is_empty() {
+                                        format!("按各子目录 Season 重新生成预览（{}）", cur.title)
+                                    } else {
+                                        match modal.season_override {
+                                            Some(s) => format!("直接应用 Season {:02} 到当前条目（{}）", s, cur.title),
+                                            None => format!("恢复自动识别季号并刷新（{}）", cur.title),
+                                        }
+                                    };
+                                    if primary_btn(ui, true, &lbl, pal.success) {
+                                        chosen = Some((
+                                            modal.idx,
+                                            modal.query.clone(),
+                                            cur.clone(),
+                                            modal.season_override,
+                                            modal.folder_season_overrides.clone(),
+                                        ));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut modal.query)
+                            .hint_text("输入中文名、英文名或原名...")
+                            .desired_width(510.0),
+                    );
+                    if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || primary_btn(ui, !modal.searching, "搜索", pal.accent)
+                    {
+                        trigger_search = true;
+                    }
+                });
+
+                if modal.searching {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在查询 TMDB...").color(pal.text_secondary));
+                    });
+                }
+                if let Some(err) = &modal.error {
+                    ui.add_space(6.0);
+                    pill_badge(ui, err, pal.danger, pal.danger_soft);
+                }
+
+                if !modal.matches.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("点击选择要应用的 TMDB 条目（将同时应用上方 Season 设置）：").color(pal.text_secondary).size(12.0));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for m in modal.matches.iter().take(10) {
+                            egui::Frame::none()
+                                .fill(pal.bg_subtle)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(10.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        pill_badge(ui, m.media_type.zh_label(), pal.accent, pal.accent_soft);
+                                        ui.label(RichText::new(m.display_name()).strong().color(pal.text_primary));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if primary_btn(ui, true, "选择", pal.success) {
+                                                chosen = Some((
+                                                    modal.idx,
+                                                    modal.query.clone(),
+                                                    m.clone(),
+                                                    modal.season_override,
+                                                    modal.folder_season_overrides.clone(),
+                                                ));
+                                            }
+                                            ui.label(
+                                                RichText::new(format!("ID: {}", m.tmdb_id))
+                                                    .size(11.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        });
+                                    });
+                                    if !m.overview.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new(&m.overview).size(11.5).color(pal.text_secondary));
+                                    }
+                                });
+                            ui.add_space(5.0);
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("取消").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+    }
+
+    if trigger_search {
+        app.start_manual_search(ctx.clone());
+    }
+    if let Some((idx, q, c, s_ov, f_ov)) = chosen {
+        app.apply_manual_choice(idx, q, c, s_ov, f_ov, ctx.clone());
+    }
+    if close_modal {
+        app.manual_modal = None;
+    }
+}
+
+fn render_confirm_exec_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    if !app.confirm_exec {
+        return;
+    }
+    let ready_plans = app.checked_ready_count();
+    let total_files = app.checked_ready_file_count();
+    let mut do_exec = false;
+    let mut cancel = false;
+    egui::Window::new("确认执行重命名")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(400.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "即将整理 {} 个条目（共 {} 个文件），当前冲突数为 0。\n\n确定要开始执行吗？",
+                ready_plans, total_files
+            ));
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_btn(ui, true, "确定执行", pal.success) {
+                    do_exec = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if do_exec {
+        app.confirm_exec = false;
+        app.start_execute(ctx.clone());
+    } else if cancel {
+        app.confirm_exec = false;
+    }
+}
+
+fn render_undo_confirm_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    let Some((ts, move_count, preview_lines)) = app.undo_confirm.as_ref().map(|u| {
+        let sample: Vec<String> = u
+            .moves
+            .iter()
+            .take(4)
+            .map(|(s, d)| {
+                format!(
+                    "• {} → {}",
+                    d.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                    s.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                )
+            })
+            .collect();
+        (u.timestamp, u.moves.len(), sample)
+    }) else {
+        return;
+    };
+
+    let mut do_undo = false;
+    let mut cancel_undo = false;
+    egui::Window::new("确认撤销上次重命名")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let when_text = if ts == 0 {
+                "最近一次".to_string()
+            } else {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let diff = now_secs.saturating_sub(ts);
+                if diff < 60 {
+                    "刚刚执行".to_string()
+                } else if diff < 3600 {
+                    format!("{} 分钟前执行", diff / 60)
+                } else if diff < 86400 {
+                    format!("{} 小时前执行", diff / 3600)
+                } else {
+                    format!("{} 天前执行", diff / 86400)
+                }
+            };
+            ui.label(format!(
+                "即将把最近一次重命名批次（{} · 共 {} 个文件）按原路径逆序还原：",
+                when_text, move_count
+            ));
+            ui.add_space(6.0);
+            for line in &preview_lines {
+                ui.label(RichText::new(line).size(12.0).color(pal.text_secondary));
+            }
+            if move_count > preview_lines.len() {
+                ui.label(
+                    RichText::new(format!("... 其余 {} 个文件", move_count - preview_lines.len()))
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+            }
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_btn(ui, true, "确认撤销", pal.warning) {
+                    do_undo = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel_undo = true;
+                }
+            });
+        });
+    if do_undo {
+        if let Some(u) = app.undo_confirm.take() {
+            app.start_undo(u.moves, ctx.clone());
+        }
+    } else if cancel_undo {
+        app.undo_confirm = None;
+    }
+}
+
+fn render_popup_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
+    if let Some(title) = app.popup_title.clone() {
+        let mut close = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(&app.popup_body);
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_btn(ui, true, "确定", pal.accent) {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            app.popup_title = None;
+        }
+    }
+}

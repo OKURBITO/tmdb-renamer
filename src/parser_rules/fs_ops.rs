@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +77,161 @@ pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
             Ok(true)
         }
     }
+}
+
+/// Execute a batch of `(src, dst)` moves in dependency-safe topological order,
+/// breaking cycles (e.g. `A <-> B` or `A -> B -> C -> A`) with same-directory temporary files.
+pub fn execute_chained_moves<F>(
+    moves: &[(PathBuf, PathBuf)],
+    mut on_step: F,
+) -> Vec<Result<bool, String>>
+where
+    F: FnMut(usize, usize),
+{
+    let total = moves.len();
+    let mut results: Vec<Result<bool, String>> = (0..total).map(|_| Ok(false)).collect();
+    if total == 0 {
+        return results;
+    }
+
+    let mut completed = 0usize;
+    let mut report_progress = |completed: &mut usize| {
+        *completed += 1;
+        on_step(*completed, total);
+    };
+
+    let src_keys: Vec<String> = moves.iter().map(|(s, _)| path_key(s)).collect();
+    let dst_keys: Vec<String> = moves.iter().map(|(_, d)| path_key(d)).collect();
+
+    let mut active: Vec<usize> = Vec::new();
+    for (i, (src, dst)) in moves.iter().enumerate() {
+        if src == dst {
+            results[i] = Ok(false);
+            report_progress(&mut completed);
+        } else if src_keys[i] == dst_keys[i] {
+            results[i] = safe_move(src, dst);
+            report_progress(&mut completed);
+        } else {
+            active.push(i);
+        }
+    }
+
+    if active.is_empty() {
+        return results;
+    }
+
+    let mut src_owner: HashMap<String, usize> = HashMap::new();
+    for &i in &active {
+        src_owner.entry(src_keys[i].clone()).or_insert(i);
+    }
+
+    // Edge blocker[i] = Some(j): move `j` currently occupies `dst[i]`, so `j` should run before `i`.
+    let mut blocker: Vec<Option<usize>> = vec![None; total];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); total];
+    let mut in_degree: Vec<usize> = vec![0; total];
+    let mut done: Vec<bool> = vec![true; total];
+    let mut temp_paths: Vec<Option<PathBuf>> = vec![None; total];
+    let mut remaining = 0usize;
+
+    for &i in &active {
+        done[i] = false;
+        remaining += 1;
+        if let Some(&j) = src_owner.get(&dst_keys[i]) {
+            if j != i {
+                blocker[i] = Some(j);
+                dependents[j].push(i);
+                in_degree[i] += 1;
+            }
+        }
+    }
+
+    let mut ready: VecDeque<usize> = VecDeque::new();
+    for &i in &active {
+        if in_degree[i] == 0 {
+            ready.push_back(i);
+        }
+    }
+
+    while remaining > 0 {
+        if let Some(i) = ready.pop_front() {
+            if done[i] {
+                continue;
+            }
+            let (ref orig_src, ref dst) = moves[i];
+            let res = if let Some(ref tmp_src) = temp_paths[i] {
+                let r = safe_move(tmp_src, dst);
+                if r.is_err() && !orig_src.exists() {
+                    let _ = fs::rename(tmp_src, orig_src);
+                }
+                r
+            } else {
+                safe_move(orig_src, dst)
+            };
+            results[i] = res;
+            done[i] = true;
+            remaining -= 1;
+            report_progress(&mut completed);
+
+            for &dep in &dependents[i] {
+                if !done[dep] && in_degree[dep] > 0 {
+                    in_degree[dep] -= 1;
+                    if in_degree[dep] == 0 {
+                        ready.push_back(dep);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Break a remaining dependency cycle by temporarily parking an unparked cycle member next to itself.
+        let Some(&start) = active.iter().find(|&&idx| !done[idx] && temp_paths[idx].is_none()) else {
+            break;
+        };
+        let mut pivot = start;
+        for _ in 0..remaining {
+            if let Some(next_j) = blocker[pivot] {
+                if !done[next_j] && temp_paths[next_j].is_none() {
+                    pivot = next_j;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let src_p = &moves[pivot].0;
+        let parent = src_p.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_p = parent.join(format!(".__tmp_chain_{}__", next_unique_suffix()));
+        match safe_move(src_p, &tmp_p) {
+            Ok(true) => {
+                temp_paths[pivot] = Some(tmp_p);
+            }
+            Ok(false) => {
+                results[pivot] = Ok(false);
+                done[pivot] = true;
+                remaining -= 1;
+                report_progress(&mut completed);
+            }
+            Err(e) => {
+                results[pivot] = Err(e);
+                done[pivot] = true;
+                remaining -= 1;
+                report_progress(&mut completed);
+            }
+        }
+        // Pivot either vacated `src_p` (via temp) or finished/failed, so unblock dependents waiting on `src_p`.
+        for &dep in &dependents[pivot] {
+            if !done[dep] && in_degree[dep] > 0 {
+                in_degree[dep] -= 1;
+                if in_degree[dep] == 0 {
+                    ready.push_back(dep);
+                }
+            }
+        }
+    }
+
+    results
 }
 
 pub fn prune_empty_dirs(src_dirs: &[PathBuf]) -> Vec<PathBuf> {
