@@ -672,6 +672,7 @@ fn render_popup_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
 fn render_update_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
     let mut start_download = None;
     let mut do_restart = None;
+    let mut relaunch_err: Option<String> = None;
     let mut close_modal = false;
 
     if let Some(um) = &app.update_modal {
@@ -744,17 +745,19 @@ fn render_update_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) 
                     );
                     ui.add_space(6.0);
                     do_restart = Some(exe_path.clone());
-                } else if let Some(ref err) = um.error {
+                }
+                if let Some(ref err) = um.error {
                     ui.label(RichText::new(err).color(pal.danger).size(12.5));
                     ui.add_space(6.0);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ref exe_path) = do_restart.clone() {
-                        if primary_btn(ui, true, "立即重启生效", pal.success)
-                            && relaunch_exe(exe_path).is_ok()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if primary_btn(ui, true, "立即重启生效", pal.success) {
+                            match relaunch_exe(exe_path) {
+                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                Err(e) => relaunch_err = Some(format!("{}，请关闭程序后手动重新打开。", e)),
+                            }
                         }
                     } else if um.installed_exe.is_none() {
                         let can_dl = !um.downloading && !um.release.download_url.is_empty();
@@ -772,7 +775,11 @@ fn render_update_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) 
             });
     }
 
-    if let Some(rel) = start_download {
+    if let Some(err) = relaunch_err {
+        if let Some(um) = &mut app.update_modal {
+            um.error = Some(err);
+        }
+    } else if let Some(rel) = start_download {
         app.start_download_update(rel, ctx.clone());
     } else if close_modal {
         app.update_modal = None;

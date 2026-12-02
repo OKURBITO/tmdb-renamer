@@ -2085,7 +2085,8 @@ fn test_v301_review_fixes_watch_quarantine_bdmv_nfo_and_air_date_versions() {
 fn test_updater_semver_release_parse_swap_and_cli() {
     use crate::headless::{parse_cli_args, CliAction};
     use crate::updater::{
-        install_staged_binary, is_newer_version, old_backup_path, parse_release_json, parse_semver,
+        cleanup_update_leftovers_for, install_staged_binary, is_allowed_download_url,
+        is_newer_version, old_backup_path, parse_release_json, parse_semver, sha256_hex,
     };
 
     assert_eq!(parse_semver("v3.0.1"), Some((3, 0, 1, false)));
@@ -2096,6 +2097,28 @@ fn test_updater_semver_release_parse_swap_and_cli() {
     assert!(!is_newer_version("v3.0.1", "3.0.1"));
     assert!(!is_newer_version("v2.9.9", "3.0.1"));
 
+    // FIPS 180-4 SHA-256 test vectors
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Download URL whitelist validation
+    assert!(is_allowed_download_url(
+        "https://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/tmdb_renamer.exe"
+    ));
+    assert!(!is_allowed_download_url(
+        "http://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/tmdb_renamer.exe"
+    ));
+    assert!(!is_allowed_download_url("https://evil.example.com/tmdb_renamer.exe"));
+    assert!(!is_allowed_download_url(
+        "https://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/../../other/evil.exe"
+    ));
+
     let mock_json = serde_json::json!({
         "tag_name": "v3.1.0",
         "name": "v3.1.0 - 自动更新测试",
@@ -2104,13 +2127,14 @@ fn test_updater_semver_release_parse_swap_and_cli() {
         "assets": [
             {
                 "name": "checksums.txt",
-                "browser_download_url": "https://example.com/checksums.txt",
+                "browser_download_url": "https://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/checksums.txt",
                 "size": 128
             },
             {
                 "name": "tmdb_renamer.exe",
-                "browser_download_url": "https://example.com/tmdb_renamer.exe",
-                "size": 5000000
+                "browser_download_url": "https://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/tmdb_renamer.exe",
+                "size": 5000000,
+                "digest": "sha256:4d7769e1a5df3d0d7488615b9fc7ead72657ddfa8216c14ee7c1a8d89649ce4f"
             }
         ]
     });
@@ -2118,10 +2142,17 @@ fn test_updater_semver_release_parse_swap_and_cli() {
     assert_eq!(rel.tag_name, "v3.1.0");
     assert_eq!(rel.version, "3.1.0");
     assert_eq!(rel.asset_name, "tmdb_renamer.exe");
-    assert_eq!(rel.download_url, "https://example.com/tmdb_renamer.exe");
+    assert_eq!(
+        rel.download_url,
+        "https://github.com/OKURBITO/tmdb-renamer/releases/download/v3.1.0/tmdb_renamer.exe"
+    );
     assert_eq!(rel.asset_size, 5_000_000);
+    assert_eq!(
+        rel.asset_sha256.as_deref(),
+        Some("4d7769e1a5df3d0d7488615b9fc7ead72657ddfa8216c14ee7c1a8d89649ce4f")
+    );
 
-    // Safe staged binary swap + .old backup creation
+    // Safe staged binary swap + .old backup + leftover cleanup (including timestamped .old.<ts>)
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2130,6 +2161,8 @@ fn test_updater_semver_release_parse_swap_and_cli() {
     fs::create_dir_all(&root).unwrap();
     let target_exe = root.join("tmdb_renamer.exe");
     let staged_new = root.join("tmdb_renamer.exe.new");
+    let stale_ts_old = root.join("tmdb_renamer.exe.old.12345");
+    fs::write(&stale_ts_old, b"old_ts").unwrap();
     fs::write(&target_exe, vec![b'A'; 2048]).unwrap();
     fs::write(&staged_new, vec![b'B'; 2048]).unwrap();
 
@@ -2137,6 +2170,10 @@ fn test_updater_semver_release_parse_swap_and_cli() {
     assert_eq!(fs::read(&target_exe).unwrap(), vec![b'B'; 2048]);
     assert_eq!(fs::read(old_backup_path(&target_exe)).unwrap(), vec![b'A'; 2048]);
     assert!(!staged_new.exists());
+
+    assert!(!cleanup_update_leftovers_for(&target_exe));
+    assert!(!old_backup_path(&target_exe).exists());
+    assert!(!stale_ts_old.exists());
 
     assert_eq!(parse_cli_args(&["--check-update".into()]), Ok(CliAction::CheckUpdate));
     assert_eq!(parse_cli_args(&["--update".into()]), Ok(CliAction::SelfUpdate));
