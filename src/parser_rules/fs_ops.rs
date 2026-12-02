@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
@@ -165,6 +166,93 @@ pub fn append_rename_history(history_path: &Path, moves: &[(PathBuf, PathBuf)]) 
         use std::io::Write;
         let _ = writeln!(file, "{}", line);
     }
+}
+
+/// Prune empty directories created along `cur_dst`'s ancestor chain after undoing `moves`,
+/// stopping before filesystem/UNC roots, explicit `stop_roots` (e.g. `media_dir`, `extras_dir`),
+/// and the deepest shared ancestor of each `(orig_src, cur_dst)` pair.
+pub fn prune_empty_undo_dirs(moves: &[(PathBuf, PathBuf)], stop_roots: &[&Path]) -> Vec<PathBuf> {
+    let mut stop_keys: HashSet<String> = HashSet::new();
+    for root in stop_roots {
+        if !root.as_os_str().is_empty() {
+            let k = path_key(root);
+            if !k.is_empty() {
+                stop_keys.insert(k);
+            }
+        }
+    }
+
+    let mut per_move_starts: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for (orig_src, cur_dst) in moves {
+        let start_dir = match cur_dst.parent() {
+            Some(p) => p.to_path_buf(),
+            None => continue,
+        };
+        let src_dir_key = orig_src.parent().map(path_key).unwrap_or_default();
+        let src_prefix = if src_dir_key.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", src_dir_key)
+        };
+        let common_key = if !src_dir_key.is_empty() {
+            start_dir.ancestors().find_map(|anc| {
+                let ak = path_key(anc);
+                if ak.is_empty() {
+                    return None;
+                }
+                if ak == src_dir_key || src_prefix.starts_with(&format!("{}/", ak)) {
+                    Some(ak)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        per_move_starts.push((start_dir, common_key));
+    }
+
+    let mut removed = Vec::new();
+    let mut removed_keys: HashSet<String> = HashSet::new();
+    // Sort deepest starting paths first so nested folders empty cleanly bottom-up
+    per_move_starts.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+
+    for (start_dir, common_key) in per_move_starts {
+        let mut cur_opt = Some(start_dir);
+        while let Some(cur) = cur_opt {
+            if cur
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+                == 0
+            {
+                break;
+            }
+            let cur_key = path_key(&cur);
+            if cur_key.is_empty()
+                || stop_keys.contains(&cur_key)
+                || common_key.as_deref() == Some(cur_key.as_str())
+            {
+                break;
+            }
+            if removed_keys.contains(&cur_key) {
+                cur_opt = cur.parent().map(|p| p.to_path_buf());
+                continue;
+            }
+            let is_empty = fs::read_dir(&cur)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(false);
+            if is_empty && fs::remove_dir(&cur).is_ok() {
+                removed_keys.insert(cur_key);
+                let next_parent = cur.parent().map(|p| p.to_path_buf());
+                removed.push(cur);
+                cur_opt = next_parent;
+            } else {
+                break;
+            }
+        }
+    }
+    removed
 }
 
 pub type RenameBatchRecord = (u64, Vec<(PathBuf, PathBuf)>);

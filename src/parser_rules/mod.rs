@@ -11,7 +11,8 @@ pub use episode::{
 };
 pub use fs_ops::{
     append_rename_history, load_last_rename_batch, pop_last_rename_batch,
-    prune_empty_ancestors_below, prune_empty_dirs, safe_move, RenameBatchRecord,
+    prune_empty_ancestors_below, prune_empty_dirs, prune_empty_undo_dirs, safe_move,
+    RenameBatchRecord,
 };
 pub use query::{
     clean_file_group_query, clean_query_name, dir_looks_like_tv, is_media_filename,
@@ -40,6 +41,17 @@ use episode::extract_movie_part;
 pub enum ItemKind {
     Main,
     Extra,
+    Metadata,
+}
+
+impl ItemKind {
+    pub fn sort_rank(&self) -> u8 {
+        match self {
+            ItemKind::Main => 0,
+            ItemKind::Metadata => 1,
+            ItemKind::Extra => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +198,42 @@ pub fn build_plan_items(
             ignore_metadata_files: false,
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_metadata_dst(
+    base_dst_root: &Path,
+    rel: &Path,
+    parts: &[String],
+    fname: &str,
+    media_type: &str,
+    multi_src: bool,
+    src_folder_name: &str,
+    folder_override: Option<i32>,
+) -> PathBuf {
+    if fname.eq_ignore_ascii_case("tvshow.nfo") || media_type == "movie" {
+        return base_dst_root.join(rel);
+    }
+    if parts.len() > 1 {
+        let p0 = &parts[0];
+        if detect_season_in_text(p0).is_some() || is_special_folder_name(p0) {
+            let s = folder_override
+                .unwrap_or_else(|| detect_season(&parts[..parts.len() - 1], "", src_folder_name));
+            let mut dst = base_dst_root.join(format!("Season {:02}", s));
+            for seg in &parts[1..] {
+                dst = dst.join(seg);
+            }
+            return dst;
+        }
+    } else if multi_src
+        && (folder_override.is_some()
+            || detect_season_in_text(src_folder_name).is_some()
+            || is_special_folder_name(src_folder_name))
+    {
+        let s = folder_override.unwrap_or_else(|| detect_season(&[], "", src_folder_name));
+        return base_dst_root.join(format!("Season {:02}", s)).join(rel);
+    }
+    base_dst_root.join(rel)
 }
 
 struct RawMovieItem {
@@ -364,6 +412,28 @@ fn build_items_core(
                 ));
         if is_explicit_extra || !is_media {
             if !is_explicit_extra && opts.ignore_metadata_files && METADATA_EXT.contains(&ext_l.as_str()) {
+                let eff_override = folder_season_overrides
+                    .get(&src_dir_key)
+                    .and_then(|o| *o)
+                    .or(season_override);
+                let meta_dst = resolve_metadata_dst(
+                    &target_parent_dir.join(&safe_folder),
+                    &rel,
+                    &parts,
+                    &fname,
+                    media_type,
+                    multi_src,
+                    &src_folder_name,
+                    eff_override,
+                );
+                // Keep untouched in place when path already matches destination; otherwise migrate along with renamed folder
+                if path_key(&src_path) != path_key(&meta_dst) {
+                    items.push(RenameItem {
+                        src: src_path,
+                        dst: meta_dst,
+                        kind: ItemKind::Metadata,
+                    });
+                }
                 continue;
             }
             if opts.archive_extras {
@@ -533,9 +603,8 @@ fn build_items_core(
     }
 
     items.sort_by(|a, b| {
-        let ka = if a.kind == ItemKind::Main { 0 } else { 1 };
-        let kb = if b.kind == ItemKind::Main { 0 } else { 1 };
-        (ka, a.dst.to_string_lossy().to_string()).cmp(&(kb, b.dst.to_string_lossy().to_string()))
+        (a.kind.sort_rank(), a.dst.to_string_lossy().to_string())
+            .cmp(&(b.kind.sort_rank(), b.dst.to_string_lossy().to_string()))
     });
 
     let cols = find_item_collisions(&items);

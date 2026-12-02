@@ -382,9 +382,8 @@ where
     }
 
     out.sort_by(|a, b| {
-        let ka = if a.kind == ItemKind::Main { 0 } else { 1 };
-        let kb = if b.kind == ItemKind::Main { 0 } else { 1 };
-        (ka, a.dst.to_string_lossy().to_string()).cmp(&(kb, b.dst.to_string_lossy().to_string()))
+        (a.kind.sort_rank(), a.dst.to_string_lossy().to_string())
+            .cmp(&(b.kind.sort_rank(), b.dst.to_string_lossy().to_string()))
     });
 
     let cols = find_item_collisions(&out);
@@ -614,7 +613,7 @@ where
 
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        if it.kind == ItemKind::Main {
+        if matches!(it.kind, ItemKind::Main | ItemKind::Metadata) {
             if let (Some(d_dir), Some(bn)) = (it.dst.parent(), it.dst.file_name()) {
                 if let (Some(parent_dir), Some(season_folder)) =
                     (d_dir.parent(), d_dir.file_name().and_then(|s| s.to_str()))

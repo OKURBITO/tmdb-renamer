@@ -307,8 +307,21 @@ fn test_mixed_src_dirs_and_src_files_and_id_tags_and_versions() {
         "{:?}",
         paths
     );
-    // tvshow.nfo ignored (neither moved nor archived), while Scans/01.jpg still archived
-    assert!(!paths.iter().any(|p| p.ends_with("tvshow.nfo")), "{:?}", paths);
+    // tvshow.nfo migrates cleanly with renamed show folder (not archived into Extras/), while Scans/01.jpg still archives
+    assert!(
+        items
+            .iter()
+            .any(|i| i.kind == ItemKind::Metadata && i.dst.to_string_lossy().replace('\\', "/").ends_with("Show (2024) [tmdbid=98765]/tvshow.nfo")),
+        "{:?}",
+        items
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.kind == ItemKind::Extra && i.dst.to_string_lossy().ends_with("tvshow.nfo")),
+        "{:?}",
+        items
+    );
     assert!(paths.iter().any(|p| p.ends_with("Scans/01.jpg")), "{:?}", paths);
 
     let _ = fs::remove_dir_all(&root);
@@ -748,4 +761,42 @@ fn test_sequel_queries_and_scoring() {
     };
     let s1_bp2: HashMap<i32, String> = (1..=7).map(|i| (i, format!("Ep{}", i))).collect();
     assert!(score_sequel_candidate(&bp2, &s1_bp2, &bp_bases, 2, &(1..=7).collect::<Vec<_>>(), Some(2001)).is_some());
+}
+
+#[test]
+fn test_prune_empty_undo_dirs_nested_extras_and_movie() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_undo_prune_{}", stamp));
+    let media_dir = root.join("Media");
+    let extras_dir = root.join("Extras");
+
+    let movie_orig = media_dir.join("MyMovie.2024.mkv");
+    let movie_dst_dir = media_dir.join("MyMovie (2024)");
+    let movie_dst = movie_dst_dir.join("MyMovie (2024).mkv");
+
+    let extra_orig_dir = media_dir.join("OldShow").join("CDs").join("Booklet");
+    let extra_orig = extra_orig_dir.join("01.jpg");
+    let extra_dst_dir = extras_dir.join("Show (2024)").join("CDs").join("Booklet");
+    let extra_dst = extra_dst_dir.join("01.jpg");
+
+    fs::create_dir_all(&movie_dst_dir).unwrap();
+    fs::create_dir_all(&extra_dst_dir).unwrap();
+    fs::create_dir_all(&extra_orig_dir).unwrap();
+    // Simulate files already moved back to orig_src during undo (dst folders are now empty)
+    fs::write(&movie_orig, b"").unwrap();
+    fs::write(&extra_orig, b"").unwrap();
+
+    let moves = vec![(movie_orig, movie_dst), (extra_orig, extra_dst)];
+    let removed = prune_empty_undo_dirs(&moves, &[media_dir.as_path(), extras_dir.as_path()]);
+    assert!(!movie_dst_dir.exists());
+    assert!(!extras_dir.join("Show (2024)").exists());
+    // Stop roots themselves remain intact
+    assert!(media_dir.exists());
+    assert!(extras_dir.exists());
+    assert!(removed.len() >= 4, "{:?}", removed);
+
+    let _ = fs::remove_dir_all(&root);
 }

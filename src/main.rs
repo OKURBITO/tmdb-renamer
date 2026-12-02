@@ -25,8 +25,8 @@ mod gui {
     use tmdb_renamer::parser_rules::{
         append_rename_history, build_plan_items_with_opts, find_collision_map,
         load_last_rename_batch, norm_path_str, path_key, pop_last_rename_batch,
-        prune_empty_ancestors_below, prune_empty_dirs, safe_move, validate_all_plans,
-        BuildPlanOptions, FolderPlan, ItemKind,
+        prune_empty_ancestors_below, prune_empty_dirs, prune_empty_undo_dirs, safe_move,
+        validate_all_plans, BuildPlanOptions, FolderPlan, ItemKind,
     };
     use tmdb_renamer::planner::{
         finalize_tv_plan_items, run_scan_pipeline, FinalizeTvOpts, PlanExecConfig,
@@ -436,6 +436,11 @@ mod gui {
             }
             for (i, it) in p.items.iter().enumerate() {
                 if it.kind == ItemKind::Main && !col_keys.contains(&path_key(&it.dst)) {
+                    self.preview_rows.push((i, false));
+                }
+            }
+            for (i, it) in p.items.iter().enumerate() {
+                if it.kind == ItemKind::Metadata && !col_keys.contains(&path_key(&it.dst)) {
                     self.preview_rows.push((i, false));
                 }
             }
@@ -871,7 +876,8 @@ mod gui {
                                 errors.push(format!("{} -> {}", it.src.display(), e));
                             }
                         }
-                        if processed.is_multiple_of(5) || processed == total_files {
+                        #[allow(clippy::manual_is_multiple_of)]
+                        if processed % 5 == 0 || processed == total_files {
                             let _ = tx.send(WorkerMsg::Status(format!(
                                 "正在执行重命名: {}/{}...",
                                 processed, total_files
@@ -928,6 +934,8 @@ mod gui {
             self.busy = true;
             let total = moves.len();
             self.status = format!("正在撤销上次重命名: 0/{}...", total);
+            let cur_media_dir = PathBuf::from(self.cfg.media_dir.trim());
+            let cur_extras_dir = PathBuf::from(self.cfg.extras_dir.trim());
             let tx = self.tx.clone();
 
             thread::spawn(move || {
@@ -935,8 +943,6 @@ mod gui {
                 let mut processed = 0usize;
                 let mut errors: Vec<String> = Vec::new();
                 let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-                let mut candidate_empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-                let mut removed_dirs: Vec<PathBuf> = Vec::new();
 
                 for (orig_src, cur_dst) in moves.iter().rev() {
                     processed += 1;
@@ -945,7 +951,6 @@ mod gui {
                     }
                     if let Some(p) = cur_dst.parent() {
                         touched_dirs.insert(p.to_path_buf());
-                        candidate_empty_dirs.insert(p.to_path_buf());
                         if let Some(pp) = p.parent() {
                             touched_dirs.insert(pp.to_path_buf());
                         }
@@ -964,7 +969,8 @@ mod gui {
                         Ok(false) => {}
                         Err(e) => errors.push(format!("{} -> {}", cur_dst.display(), e)),
                     }
-                    if processed.is_multiple_of(5) || processed == total {
+                    #[allow(clippy::manual_is_multiple_of)]
+                    if processed % 5 == 0 || processed == total {
                         let _ = tx.send(WorkerMsg::Status(format!(
                             "正在撤销重命名: {}/{}...",
                             processed, total
@@ -973,26 +979,15 @@ mod gui {
                     }
                 }
 
-                // Prune empty Season/Show folders left behind after rollback (deepest first)
-                let mut dirs_vec: Vec<PathBuf> = candidate_empty_dirs.into_iter().collect();
-                for d in &dirs_vec.clone() {
-                    if let Some(p) = d.parent() {
-                        if d.file_name()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.starts_with("Season "))
-                            .unwrap_or(false)
-                        {
-                            dirs_vec.push(p.to_path_buf());
-                        }
-                    }
-                }
-                dirs_vec.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-                for dp in dirs_vec {
-                    let is_empty = fs::read_dir(&dp)
-                        .map(|mut rd| rd.next().is_none())
-                        .unwrap_or(false);
-                    if is_empty && fs::remove_dir(&dp).is_ok() {
-                        removed_dirs.push(dp);
+                // Prune all empty ancestor folders created during rename (seasons, show/movie roots, nested extras)
+                let stop_refs: Vec<&Path> = [cur_media_dir.as_path(), cur_extras_dir.as_path()]
+                    .into_iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+                let removed_dirs = prune_empty_undo_dirs(&moves, &stop_refs);
+                for dp in &removed_dirs {
+                    if let Some(pp) = dp.parent() {
+                        touched_dirs.insert(pp.to_path_buf());
                     }
                 }
 
@@ -1333,7 +1328,7 @@ mod gui {
                                     pal,
                                 )
                                 .on_hover_text(
-                                    "开启后跳过根目录与季目录下的 .nfo / 海报图片（如 poster.jpg、tvshow.nfo），不会当作非正片特典移入归档目录（Scans/CDs 内图集不受影响）。",
+                                    "开启后保留 .nfo / 本地海报图片（如 poster.jpg、tvshow.nfo），不会被当作非正片特典移走；目录原地不动时跳过，跨目录改名时随作品迁入新主目录（Scans/CDs 内图集仍归入特典）。",
                                 );
                             });
                         });
@@ -1566,7 +1561,7 @@ mod gui {
                                                     .strip_prefix(base_ref)
                                                     .map(|r| r.to_string_lossy().to_string())
                                                     .unwrap_or_else(|_| it.src.to_string_lossy().to_string());
-                                                let rel_dst = if it.kind == ItemKind::Main {
+                                                let rel_dst = if matches!(it.kind, ItemKind::Main | ItemKind::Metadata) {
                                                     it.dst
                                                         .strip_prefix(base_ref)
                                                         .map(|r| r.to_string_lossy().to_string())
@@ -1580,6 +1575,8 @@ mod gui {
                                                         pill_badge(ui, "⚠ 冲突", pal.danger, pal.danger_soft);
                                                     } else if it.kind == ItemKind::Main {
                                                         pill_badge(ui, "正片/字幕", pal.accent, pal.accent_soft);
+                                                    } else if it.kind == ItemKind::Metadata {
+                                                        pill_badge(ui, "保留元数据", pal.success, pal.success_soft);
                                                     } else {
                                                         pill_badge(ui, "特典归档", pal.text_secondary, pal.bg_subtle);
                                                     }
@@ -1885,9 +1882,27 @@ mod gui {
                     .default_width(480.0)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
+                        let when_text = if ts == 0 {
+                            "最近一次".to_string()
+                        } else {
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let diff = now_secs.saturating_sub(ts);
+                            if diff < 60 {
+                                "刚刚执行".to_string()
+                            } else if diff < 3600 {
+                                format!("{} 分钟前执行", diff / 60)
+                            } else if diff < 86400 {
+                                format!("{} 小时前执行", diff / 3600)
+                            } else {
+                                format!("{} 天前执行", diff / 86400)
+                            }
+                        };
                         ui.label(format!(
-                            "即将把最近一次重命名批次（记录时间戳 {} · 共 {} 个文件）按原路径逆序还原：",
-                            ts, move_count
+                            "即将把最近一次重命名批次（{} · 共 {} 个文件）按原路径逆序还原：",
+                            when_text, move_count
                         ));
                         ui.add_space(6.0);
                         for line in &preview_lines {
