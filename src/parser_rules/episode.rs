@@ -1,7 +1,52 @@
 use regex::Regex;
+use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use super::query::split_media_ext;
+
+/// Return true if `dir` is a Blu-ray (`BDMV`) or DVD (`VIDEO_TS`) disc root that must remain intact.
+pub fn is_disc_root(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.eq_ignore_ascii_case("BDMV") {
+                if let Ok(rd2) = fs::read_dir(&p) {
+                    if rd2.flatten().any(|e| {
+                        e.path().is_file()
+                            && e.file_name()
+                                .to_str()
+                                .is_some_and(|n| {
+                                    n.eq_ignore_ascii_case("index.bdmv")
+                                        || n.eq_ignore_ascii_case("MovieObject.bdmv")
+                                })
+                    }) {
+                        return true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("VIDEO_TS") {
+                if let Ok(rd2) = fs::read_dir(&p) {
+                    if rd2.flatten().any(|e| {
+                        e.path().is_file()
+                            && e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case("VIDEO_TS.IFO"))
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 const EXTRA_DIRS: &[&str] = &[
     "cds", "scans", "fonts", "ncop&nced", "ncop", "nced", "pv", "pvs",
@@ -140,6 +185,14 @@ pub fn detect_season_in_text(text: &str) -> Option<i32> {
     });
     if let Some(c) = re_ki.captures(text) {
         return cn_num_to_i32(&c[1]).filter(|&v| (1..=99).contains(&v));
+    }
+    if text.matches('[').count() + text.matches('【').count() >= 2 {
+        let hint = super::query::parse_with_anitomy(text);
+        if let Some(s) = hint.season {
+            if (1..=99).contains(&s) {
+                return Some(s);
+            }
+        }
     }
     None
 }
@@ -418,6 +471,12 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
         return (Some(c[1].to_string()), None);
     }
 
+    // Prevent weak bracket/trailing number patterns from treating part of a calendar air-date
+    // (e.g. `2024-03-10` -> `-10`) as an episode number when no explicit episode tag exists.
+    if extract_air_date(fname).is_some() {
+        return (None, None);
+    }
+
     let re_br = RE_BRACKET
         .get_or_init(|| Regex::new(r"(?i)\[(\d{1,4}(?:\.\d)?)(?:v\d+)?\]").unwrap());
     for c in re_br.captures_iter(&stem) {
@@ -443,11 +502,86 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
         }
     }
 
+    // Fallback to anitomy-ng for multi-bracket anime filenames or unusual version/episode layouts
+    if stem.matches('[').count() + stem.matches('【').count() >= 2 {
+        let hint = super::query::parse_with_anitomy(fname);
+        if let Some(ep) = hint.episode {
+            if is_plausible_ep(&ep) {
+                let end_valid = hint
+                    .episode_end
+                    .filter(|&e2| {
+                        ep.parse::<i32>()
+                            .ok()
+                            .is_some_and(|e1| e2 > e1 && e2 - e1 <= 12)
+                    });
+                return (Some(ep), end_valid);
+            }
+        }
+    }
+
     (None, None)
 }
 
 pub fn extract_episode(fname: &str) -> Option<String> {
     extract_episode_range(fname).0
+}
+
+/// Extract air-date episode identifiers (`YYYY-MM-DD`, `YYYY.MM.DD`, `YYYY_MM_DD`, `YYYYMMDD`)
+/// commonly used by variety shows and talk shows, returning normalized `YYYY-MM-DD`.
+pub fn extract_air_date(fname: &str) -> Option<String> {
+    static RE_DATE_SEP: OnceLock<Regex> = OnceLock::new();
+    static RE_DATE_COMPACT: OnceLock<Regex> = OnceLock::new();
+
+    let (stem, _) = split_media_ext(fname);
+    let valid_ymd = |y: i32, m: u32, d: u32| -> bool {
+        if !(1950..=2099).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return false;
+        }
+        let max_day = match m {
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                    29
+                } else {
+                    28
+                }
+            }
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        d <= max_day
+    };
+
+    let re_sep = RE_DATE_SEP.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])(?:[^0-9]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_sep.captures(&stem) {
+        let (y, m, d) = (
+            c[1].parse::<i32>().unwrap_or(0),
+            c[2].parse::<u32>().unwrap_or(0),
+            c[3].parse::<u32>().unwrap_or(0),
+        );
+        if valid_ymd(y, m, d) {
+            return Some(format!("{:04}-{:02}-{:02}", y, m, d));
+        }
+    }
+
+    let re_compact = RE_DATE_COMPACT.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9A-Za-z])((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[^0-9A-Za-z]|$)")
+            .unwrap()
+    });
+    if let Some(c) = re_compact.captures(&stem) {
+        let (y, m, d) = (
+            c[1].parse::<i32>().unwrap_or(0),
+            c[2].parse::<u32>().unwrap_or(0),
+            c[3].parse::<u32>().unwrap_or(0),
+        );
+        if valid_ymd(y, m, d) {
+            return Some(format!("{:04}-{:02}-{:02}", y, m, d));
+        }
+    }
+
+    None
 }
 
 /// Preserve multi-part episode tags like 'Part1' / 'Part 2' to avoid collapsing split episodes.

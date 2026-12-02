@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use super::theme::{pill_badge, primary_btn, segment_btn, segment_btn_resp, toggle_pill, Palette};
 use super::win_shell::parse_custom_extra_dirs;
 use super::RenamerApp;
-use tmdb_renamer::config::{MediaType, TmdbIdTagMode};
+use tmdb_renamer::config::{MediaServerKind, MediaType, TmdbIdTagMode, TransferMode};
 use tmdb_renamer::parser_rules::norm_path_str;
 use tmdb_renamer::tmdb_client::TMDBMatch;
 
 pub struct UndoConfirmModal {
     pub timestamp: u64,
+    pub mode: TransferMode,
     pub moves: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -86,6 +87,56 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
             ui.separator();
             ui.add_space(6.0);
 
+            ui.label(RichText::new("目标媒体库、二级分类与处理方式").strong().size(13.0).color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("输出根目录").color(pal.text_secondary).size(12.5))
+                    .on_hover_text("留空表示在原目录原地重命名；设置路径后可将整理结果输出到统一媒体库目录");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.cfg.output_root_dir)
+                        .hint_text("留空 = 原地整理；设置后可开启二级分类输出（如 \\\\NAS\\媒体库）")
+                        .desired_width((ui.available_width() - 88.0).max(200.0)),
+                );
+                if ui.add_enabled(!app.busy, egui::Button::new("选择...")).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_title("选择目标媒体库根目录").pick_folder() {
+                        app.cfg.output_root_dir =
+                            norm_path_str(&p.to_string_lossy()).to_string_lossy().to_string();
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                toggle_pill(
+                    ui,
+                    &mut app.cfg.enable_category_routing,
+                    "自动二级分类（电影/剧集/动漫/纪录片）",
+                    pal,
+                )
+                .on_hover_text("设置「输出根目录」后生效，按 TMDB 类型与制片地区分流（规则可在 config.json 中自定义 category_rules）");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("入库方式").color(pal.text_secondary).size(12.5));
+                for (val, lbl, tip) in [
+                    (TransferMode::Move, "移动重命名", "将文件移动并重命名到目标路径，适合普通整理"),
+                    (TransferMode::Hardlink, "硬链接（保种）", "同盘秒级创建硬链接，不占双倍空间且不影响 BT/PT 做种"),
+                    (TransferMode::Copy, "仅复制", "保留原文件，复制一份重命名到目标位置"),
+                ] {
+                    if segment_btn_resp(ui, app.cfg.transfer_mode == val, lbl, pal)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        app.cfg.transfer_mode = val;
+                    }
+                }
+                if app.cfg.transfer_mode == TransferMode::Hardlink {
+                    toggle_pill(ui, &mut app.cfg.hardlink_cross_device_copy, "跨盘回退复制", pal)
+                        .on_hover_text("开启后跨分区无法硬链接时自动回退为复制；关闭则报错提醒避免意外占用双倍空间");
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
             ui.label(RichText::new("特典归档与自定义目录").strong().size(13.0).color(pal.text_primary));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -141,6 +192,10 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
                     .on_hover_text(
                         "开启后保留 .nfo / 本地海报图片（如 poster.jpg、tvshow.nfo），单集 .nfo 与 -thumb 缩略图会同步跟随剧集重命名；Scans/CDs 内图集仍归入特典。",
                     );
+                toggle_pill(ui, &mut app.cfg.write_minimal_nfo, "缺失时写入最小化 NFO", pal)
+                    .on_hover_text(
+                        "当目标目录无 .nfo 文件时自动写入含 <tmdbid> 的 movie.nfo / tvshow.nfo，锁定 Emby/Jellyfin/Plex 刮削结果。",
+                    );
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -158,6 +213,43 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
                     }
                 }
             });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("媒体服务器刷新通知（可选）").strong().size(13.0).color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for kind in [
+                    MediaServerKind::None,
+                    MediaServerKind::Emby,
+                    MediaServerKind::Jellyfin,
+                    MediaServerKind::Plex,
+                ] {
+                    if segment_btn(ui, app.cfg.media_server_kind == kind, kind.zh_label(), pal) {
+                        app.cfg.media_server_kind = kind;
+                    }
+                }
+            });
+            if app.cfg.media_server_kind != MediaServerKind::None {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("服务地址").color(pal.text_secondary).size(12.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.cfg.media_server_url)
+                            .hint_text("http://127.0.0.1:8096 或 :32400")
+                            .desired_width(220.0),
+                    );
+                    ui.label(RichText::new("Token").color(pal.text_secondary).size(12.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.cfg.media_server_token)
+                            .password(true)
+                            .hint_text("API Key / X-Plex-Token")
+                            .desired_width(180.0),
+                    );
+                });
+            }
 
             ui.add_space(8.0);
             ui.separator();
@@ -417,17 +509,18 @@ fn render_confirm_exec_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Pal
     }
     let ready_plans = app.checked_ready_count();
     let total_files = app.checked_ready_file_count();
+    let mode_lbl = app.cfg.transfer_mode.zh_label();
     let mut do_exec = false;
     let mut cancel = false;
-    egui::Window::new("确认执行重命名")
+    egui::Window::new(format!("确认执行{}", mode_lbl))
         .collapsible(false)
         .resizable(false)
         .default_width(400.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.label(format!(
-                "即将整理 {} 个条目（共 {} 个文件），当前冲突数为 0。\n\n确定要开始执行吗？",
-                ready_plans, total_files
+                "即将以「{}」方式处理 {} 个条目（共 {} 个文件/目录），当前冲突数为 0。\n\n确定要开始执行吗？",
+                mode_lbl, ready_plans, total_files
             ));
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -448,7 +541,7 @@ fn render_confirm_exec_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Pal
 }
 
 fn render_undo_confirm_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette) {
-    let Some((ts, move_count, preview_lines)) = app.undo_confirm.as_ref().map(|u| {
+    let Some((ts, mode, move_count, preview_lines)) = app.undo_confirm.as_ref().map(|u| {
         let sample: Vec<String> = u
             .moves
             .iter()
@@ -461,14 +554,14 @@ fn render_undo_confirm_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Pal
                 )
             })
             .collect();
-        (u.timestamp, u.moves.len(), sample)
+        (u.timestamp, u.mode, u.moves.len(), sample)
     }) else {
         return;
     };
 
     let mut do_undo = false;
     let mut cancel_undo = false;
-    egui::Window::new("确认撤销上次重命名")
+    egui::Window::new("确认撤销上次操作")
         .collapsible(false)
         .resizable(false)
         .default_width(480.0)
@@ -492,17 +585,27 @@ fn render_undo_confirm_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Pal
                     format!("{} 天前执行", diff / 86400)
                 }
             };
-            ui.label(format!(
-                "即将把最近一次重命名批次（{} · 共 {} 个文件）按原路径逆序还原：",
-                when_text, move_count
-            ));
+            let action_desc = if mode == TransferMode::Move {
+                format!(
+                    "即将把最近一次移动批次（{} · 共 {} 个条目）按原路径逆序还原：",
+                    when_text, move_count
+                )
+            } else {
+                format!(
+                    "即将移除最近一次「{}」生成的目标副本（{} · 共 {} 个条目），做种/原始源文件保持完整不动：",
+                    mode.zh_label(),
+                    when_text,
+                    move_count
+                )
+            };
+            ui.label(action_desc);
             ui.add_space(6.0);
             for line in &preview_lines {
                 ui.label(RichText::new(line).size(12.0).color(pal.text_secondary));
             }
             if move_count > preview_lines.len() {
                 ui.label(
-                    RichText::new(format!("... 其余 {} 个文件", move_count - preview_lines.len()))
+                    RichText::new(format!("... 其余 {} 个条目", move_count - preview_lines.len()))
                         .size(12.0)
                         .color(pal.text_secondary),
                 );
@@ -519,7 +622,7 @@ fn render_undo_confirm_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Pal
         });
     if do_undo {
         if let Some(u) = app.undo_confirm.take() {
-            app.start_undo(u.moves, ctx.clone());
+            app.start_undo(u.mode, u.moves, ctx.clone());
         }
     } else if cancel_undo {
         app.undo_confirm = None;

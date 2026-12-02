@@ -5,26 +5,29 @@ mod reconcile;
 mod sequel;
 
 pub use episode::{
-    detect_season, detect_season_in_text, extract_episode, extract_episode_range, extract_part_tag,
-    extract_sxe_numbers, extract_version_tag, fmt_episode, has_explicit_sxe_season,
-    is_child_season_or_special_folder, is_extra_rel, is_extra_rel_with_custom,
-    is_special_folder_name,
+    detect_season, detect_season_in_text, extract_air_date, extract_episode,
+    extract_episode_range, extract_part_tag, extract_sxe_numbers, extract_version_tag,
+    fmt_episode, has_explicit_sxe_season, is_child_season_or_special_folder, is_disc_root,
+    is_extra_rel, is_extra_rel_with_custom, is_special_folder_name,
 };
 pub use fs_ops::{
-    append_rename_history, execute_chained_moves, load_last_rename_batch, pop_last_rename_batch,
-    prune_empty_ancestors_below, prune_empty_dirs, prune_empty_undo_dirs, safe_move,
-    RenameBatchRecord,
+    append_rename_history, append_transfer_history, execute_chained_moves,
+    execute_chained_transfers, load_last_rename_batch, load_last_transfer_batch,
+    pop_last_rename_batch, prune_empty_ancestors_below, prune_empty_dirs, prune_empty_undo_dirs,
+    safe_move, safe_transfer, undo_transferred_target, RenameBatchRecord, TransferBatchRecord,
 };
 pub use query::{
-    build_search_query_candidates, clean_file_group_query, clean_query_name,
-    dir_looks_like_single_movie, dir_looks_like_tv, has_explicit_tv_marker, has_tv_batch_hint,
-    is_media_filename, is_plausible_release_year, is_video_filename, norm_path_str, path_key,
-    sanitize_filename, split_ext_pair, split_media_ext, strip_year_suffix, METADATA_EXT, SUB_EXT,
-    VIDEO_EXT,
+    apply_custom_text_rules, build_search_query_candidates, clean_file_group_query,
+    clean_query_name, dir_looks_like_single_movie, dir_looks_like_tv, extract_explicit_ids,
+    extract_explicit_ids_from_target, has_explicit_tv_marker, has_tv_batch_hint,
+    is_media_filename, is_plausible_release_year, is_video_filename, norm_path_str, parse_nfo_ids,
+    parse_with_anitomy, path_key, sanitize_filename, split_ext_pair, split_media_ext,
+    strip_year_suffix, ExplicitMediaIds, METADATA_EXT, SUB_EXT, VIDEO_EXT,
 };
 pub use reconcile::{
-    attach_episode_titles, attach_season_names, find_collision_map, find_item_collisions,
-    reconcile_tv_episodes, validate_all_plans,
+    attach_episode_titles, attach_season_names, detect_target_arc_season, find_collision_map,
+    find_item_collisions, reconcile_tv_episodes, reconcile_tv_episodes_with_ctx,
+    reconcile_with_episode_group, resolve_air_date_episodes, validate_all_plans, ReconcileContext,
 };
 pub use sequel::{
     build_sequel_base_names, build_sequel_search_queries, extract_sequel_num_from_rem,
@@ -327,6 +330,7 @@ struct RawTvItem {
     s: i32,
     ep: String,
     ep_end: Option<i32>,
+    air_date: Option<String>,
     part_tag: String,
     ver_suffix: String,
     full_ext: String,
@@ -402,7 +406,9 @@ fn build_items_core(
     let multi_src = src_dirs.len() > 1 || (!src_dirs.is_empty() && !src_files.is_empty());
 
     // Iterate BOTH explicit `src_files` AND owned `src_dirs` (deduplicated) so mixed sources never drop either half.
+    // Protect BDMV / VIDEO_TS disc roots as indivisible directory items without recursing into .m2ts / .vob streams.
     let mut entries: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+    let mut disc_entries: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
     let mut seen_src_keys: HashSet<String> = HashSet::new();
 
     if !src_files.is_empty() {
@@ -433,13 +439,33 @@ fn build_items_core(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let mut files: Vec<PathBuf> = WalkDir::new(src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut discs: Vec<PathBuf> = Vec::new();
+        let mut walker = WalkDir::new(src_dir).into_iter();
+        while let Some(Ok(entry)) = walker.next() {
+            if entry.file_type().is_dir() {
+                if is_disc_root(entry.path()) {
+                    discs.push(entry.into_path());
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if entry.file_type().is_file() {
+                files.push(entry.into_path());
+            }
+        }
+        discs.sort();
         files.sort();
+        for disc_path in discs {
+            if !seen_src_keys.insert(path_key(&disc_path)) {
+                continue;
+            }
+            let rel = match disc_path.strip_prefix(src_dir) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => continue,
+            };
+            disc_entries.push((src_dir_key.clone(), src_folder_name.clone(), disc_path, rel));
+        }
         for src_path in files {
             if !seen_src_keys.insert(path_key(&src_path)) {
                 continue;
@@ -455,6 +481,71 @@ fn build_items_core(
     let mut items: Vec<RenameItem> = Vec::new();
     let mut raw_movies: Vec<RawMovieItem> = Vec::new();
     let mut raw_tv: Vec<RawTvItem> = Vec::new();
+
+    let disc_count = disc_entries.len();
+    for (idx, (src_dir_key, src_folder_name, disc_path, rel)) in disc_entries.into_iter().enumerate() {
+        let rel_parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let raw_disc_name = disc_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let disc_label = if rel_parts.is_empty() {
+            if disc_count > 1 {
+                format!("Disc {}", idx + 1)
+            } else {
+                raw_disc_name.to_string()
+            }
+        } else {
+            rel_parts.last().cloned().unwrap_or_else(|| format!("Disc {}", idx + 1))
+        };
+
+        let dst_path = if media_type == MediaType::Movie {
+            if disc_count == 1 && (entries.is_empty() || rel_parts.is_empty()) {
+                target_parent_dir.join(&safe_folder)
+            } else if rel_parts.is_empty() {
+                target_parent_dir
+                    .join(&safe_folder)
+                    .join(sanitize_filename(&disc_label, 80))
+            } else {
+                let mut d = target_parent_dir.join(&safe_folder);
+                for seg in &rel_parts {
+                    d = d.join(sanitize_filename(seg, 80));
+                }
+                d
+            }
+        } else {
+            let eff_override = folder_season_overrides
+                .get(&src_dir_key)
+                .and_then(|o| *o)
+                .or(season_override);
+            let s = eff_override.unwrap_or_else(|| {
+                let mut fake_parts = rel_parts.clone();
+                fake_parts.push("disc".to_string());
+                detect_season(&fake_parts, &disc_label, &src_folder_name)
+            });
+            let fallback_disc = format!("Disc {}", idx + 1);
+            let safe_disc = sanitize_filename(
+                if rel_parts.is_empty() {
+                    &fallback_disc
+                } else {
+                    &disc_label
+                },
+                80,
+            );
+            target_parent_dir
+                .join(&safe_folder)
+                .join(format!("Season {:02}", s))
+                .join(safe_disc)
+        };
+        items.push(RenameItem {
+            src: disc_path,
+            dst: dst_path,
+            kind: ItemKind::Main,
+        });
+    }
 
     for (src_dir_key, src_folder_name, src_path, rel) in entries {
         let fname = match src_path.file_name().and_then(|s| s.to_str()) {
@@ -541,21 +632,25 @@ fn build_items_core(
                 is_sub,
             });
         } else {
-            let (ep, ep_end) = match extract_episode_range(&fname) {
-                (Some(e), e2) => (e, e2),
+            let (ep, ep_end, air_date) = match extract_episode_range(&fname) {
+                (Some(e), e2) => (e, e2, None),
                 (None, _) => {
-                    if opts.archive_extras {
-                        if let Some(ex_root) = opts.extras_root_dir {
-                            if !ex_root.as_os_str().is_empty() {
-                                items.push(RenameItem {
-                                    src: src_path,
-                                    dst: ex_root.join(&safe_base_folder).join(&extra_rel),
-                                    kind: ItemKind::Extra,
-                                });
+                    if let Some(ad) = extract_air_date(&fname) {
+                        (String::new(), None, Some(ad))
+                    } else {
+                        if opts.archive_extras {
+                            if let Some(ex_root) = opts.extras_root_dir {
+                                if !ex_root.as_os_str().is_empty() {
+                                    items.push(RenameItem {
+                                        src: src_path,
+                                        dst: ex_root.join(&safe_base_folder).join(&extra_rel),
+                                        kind: ItemKind::Extra,
+                                    });
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
                 }
             };
             let eff_override = folder_season_overrides
@@ -577,6 +672,7 @@ fn build_items_core(
                 s,
                 ep,
                 ep_end,
+                air_date,
                 part_tag,
                 ver_suffix,
                 full_ext,
@@ -636,6 +732,9 @@ fn build_items_core(
         let resolved_eps: Vec<(String, String)> = raw_tv
             .iter()
             .map(|item| {
+                if let Some(ref ad) = item.air_date {
+                    return (ad.clone(), String::new());
+                }
                 if let Some(&off) = offsets.get(&item.s) {
                     if !item.ep.contains('.') {
                         let n = item.ep.parse::<i32>().unwrap_or(0) - off;
@@ -659,7 +758,12 @@ fn build_items_core(
             .zip(resolved_eps.iter())
             .map(|(item, (ep_fmt, end_suffix))| {
                 (
-                    (item.s, ep_fmt.clone(), end_suffix.clone(), item.part_tag.clone()),
+                    (
+                        item.s,
+                        ep_fmt.clone(),
+                        end_suffix.clone(),
+                        item.part_tag.clone(),
+                    ),
                     item.src_path.as_path(),
                     item.ver_suffix.as_str(),
                     item.is_sub,
@@ -671,10 +775,17 @@ fn build_items_core(
         for ((item, (ep_fmt, end_suffix)), eff_ver) in
             raw_tv.into_iter().zip(resolved_eps).zip(resolved_vers)
         {
-            let dst_name = format!(
-                "{} S{:02}E{}{}{}{}{}",
-                base_title, item.s, ep_fmt, end_suffix, item.part_tag, eff_ver, item.full_ext
-            );
+            let dst_name = if let Some(ref ad) = item.air_date {
+                format!(
+                    "{} {}{}{}{}",
+                    base_title, ad, item.part_tag, eff_ver, item.full_ext
+                )
+            } else {
+                format!(
+                    "{} S{:02}E{}{}{}{}{}",
+                    base_title, item.s, ep_fmt, end_suffix, item.part_tag, eff_ver, item.full_ext
+                )
+            };
             let dst_path = target_parent_dir
                 .join(&safe_folder)
                 .join(format!("Season {:02}", item.s))

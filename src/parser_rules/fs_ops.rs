@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 use super::query::path_key;
+use crate::config::TransferMode;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -28,11 +29,114 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
 }
 
-pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_dst = parent.join(format!(".__tmdb_copy_tmp_{}__", next_unique_suffix()));
+    if let Err(e) = fs::copy(src, &tmp_dst) {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!("跨盘复制失败: {}", e));
+    }
+    if let Err(e) = fs::rename(&tmp_dst, dst) {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!("跨盘落盘重命名失败: {}", e));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.path();
+        let rel = p
+            .strip_prefix(src_dir)
+            .map_err(|e| format!("路径计算失败: {}", e))?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst_dir.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target).map_err(|e| format!("创建子目录失败: {}", e))?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败: {}", e))?;
+            }
+            copy_file_atomic(p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn transfer_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    mode: TransferMode,
+    cross_device_copy: bool,
+) -> Result<(), String> {
+    match mode {
+        TransferMode::Move => match fs::rename(src_dir, dst_dir) {
+            Ok(()) => Ok(()),
+            Err(rename_err) => {
+                if !is_cross_device_error(&rename_err) {
+                    return Err(format!("目录移动失败: {}", rename_err));
+                }
+                copy_dir_recursive(src_dir, dst_dir)?;
+                fs::remove_dir_all(src_dir)
+                    .map_err(|e| format!("删除原目录失败: {}", e))?;
+                Ok(())
+            }
+        },
+        TransferMode::Copy => copy_dir_recursive(src_dir, dst_dir),
+        TransferMode::Hardlink => {
+            fs::create_dir_all(dst_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+            for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                let rel = p
+                    .strip_prefix(src_dir)
+                    .map_err(|e| format!("路径计算失败: {}", e))?;
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let target = dst_dir.join(rel);
+                if entry.file_type().is_dir() {
+                    fs::create_dir_all(&target).map_err(|e| format!("创建子目录失败: {}", e))?;
+                } else if entry.file_type().is_file() {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败: {}", e))?;
+                    }
+                    match fs::hard_link(p, &target) {
+                        Ok(()) => {}
+                        Err(e) if is_cross_device_error(&e) => {
+                            if cross_device_copy {
+                                copy_file_atomic(p, &target)?;
+                            } else {
+                                return Err(format!(
+                                    "跨分区/跨共享无法创建硬链接（{}）：请保证在同一卷或开启「跨盘回退复制」",
+                                    e
+                                ));
+                            }
+                        }
+                        Err(e) => return Err(format!("创建硬链接失败: {}", e)),
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn safe_transfer(
+    src: &Path,
+    dst: &Path,
+    mode: TransferMode,
+    cross_device_copy: bool,
+) -> Result<bool, String> {
     if src == dst {
         return Ok(false);
     }
     if path_key(src) == path_key(dst) {
+        if mode != TransferMode::Move {
+            return Ok(false);
+        }
         let parent = src.parent().unwrap_or_else(|| Path::new("."));
         let tmp = parent.join(format!(".__tmp_rename_{}__", next_unique_suffix()));
         fs::rename(src, &tmp).map_err(|e| format!("临时重命名失败: {}", e))?;
@@ -50,33 +154,76 @@ pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
     }
 
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(true),
-        Err(rename_err) => {
-            if !is_cross_device_error(&rename_err) {
-                return Err(format!(
-                    "直接移动失败（文件可能正被下载器做种或播放器占用）: {}",
-                    rename_err
-                ));
+    if src.is_dir() {
+        transfer_dir(src, dst, mode, cross_device_copy)?;
+        return Ok(true);
+    }
+
+    match mode {
+        TransferMode::Move => match fs::rename(src, dst) {
+            Ok(()) => Ok(true),
+            Err(rename_err) => {
+                if !is_cross_device_error(&rename_err) {
+                    return Err(format!(
+                        "直接移动失败（文件可能正被下载器做种或播放器占用）: {}",
+                        rename_err
+                    ));
+                }
+                copy_file_atomic(src, dst)?;
+                if let Err(e) = fs::remove_file(src) {
+                    let _ = fs::remove_file(dst);
+                    return Err(format!("删除源文件失败: {}", e));
+                }
+                Ok(true)
             }
-            // Atomic cross-drive / SMB copy via temporary file to prevent half-written files on interruption
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            let tmp_dst = parent.join(format!(".__tmdb_copy_tmp_{}__", next_unique_suffix()));
-            if let Err(e) = fs::copy(src, &tmp_dst) {
-                let _ = fs::remove_file(&tmp_dst);
-                return Err(format!("跨盘复制失败: {}", e));
-            }
-            if let Err(e) = fs::rename(&tmp_dst, dst) {
-                let _ = fs::remove_file(&tmp_dst);
-                return Err(format!("跨盘落盘重命名失败: {}", e));
-            }
-            if let Err(e) = fs::remove_file(src) {
-                let _ = fs::remove_file(dst);
-                return Err(format!("删除源文件失败: {}", e));
-            }
+        },
+        TransferMode::Copy => {
+            copy_file_atomic(src, dst)?;
             Ok(true)
         }
+        TransferMode::Hardlink => match fs::hard_link(src, dst) {
+            Ok(()) => Ok(true),
+            Err(e) if is_cross_device_error(&e) => {
+                if cross_device_copy {
+                    copy_file_atomic(src, dst)?;
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "跨分区/跨共享无法创建硬链接（{}）：请确保源与目标位于同一磁盘/共享卷，或开启「跨盘回退复制」",
+                        e
+                    ))
+                }
+            }
+            Err(e) => Err(format!("创建硬链接失败: {}", e)),
+        },
     }
+}
+
+pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
+    safe_transfer(src, dst, TransferMode::Move, true)
+}
+
+/// Execute a batch of `(src, dst)` transfers according to `mode`.
+/// In `Move` mode, executes in dependency-safe topological order and breaks cycles via temp files.
+pub fn execute_chained_transfers<F>(
+    moves: &[(PathBuf, PathBuf)],
+    mode: TransferMode,
+    cross_device_copy: bool,
+    mut on_step: F,
+) -> Vec<Result<bool, String>>
+where
+    F: FnMut(usize, usize),
+{
+    if mode != TransferMode::Move {
+        let total = moves.len();
+        let mut results = Vec::with_capacity(total);
+        for (i, (src, dst)) in moves.iter().enumerate() {
+            results.push(safe_transfer(src, dst, mode, cross_device_copy));
+            on_step(i + 1, total);
+        }
+        return results;
+    }
+    execute_chained_moves(moves, on_step)
 }
 
 /// Execute a batch of `(src, dst)` moves in dependency-safe topological order,
@@ -292,6 +439,14 @@ pub fn prune_empty_ancestors_below(dirs: &[PathBuf], stop_at: &Path) -> Vec<Path
 }
 
 pub fn append_rename_history(history_path: &Path, moves: &[(PathBuf, PathBuf)]) {
+    append_transfer_history(history_path, moves, TransferMode::Move);
+}
+
+pub fn append_transfer_history(
+    history_path: &Path,
+    moves: &[(PathBuf, PathBuf)],
+    mode: TransferMode,
+) {
     if moves.is_empty() {
         return;
     }
@@ -310,6 +465,7 @@ pub fn append_rename_history(history_path: &Path, moves: &[(PathBuf, PathBuf)]) 
         .collect();
     let line = serde_json::json!({
         "timestamp_unix": ts,
+        "mode": mode.as_str(),
         "count": entries.len(),
         "moves": entries,
     });
@@ -411,9 +567,12 @@ pub fn prune_empty_undo_dirs(moves: &[(PathBuf, PathBuf)], stop_roots: &[&Path])
 }
 
 pub type RenameBatchRecord = (u64, Vec<(PathBuf, PathBuf)>);
+pub type TransferBatchRecord = (u64, TransferMode, Vec<(PathBuf, PathBuf)>);
 
-/// Load the most recent batch of moves `(timestamp_unix, [(src, dst)])` from `rename_history.jsonl`.
-pub fn load_last_rename_batch(history_path: &Path) -> Result<Option<RenameBatchRecord>, String> {
+/// Load the most recent batch of transfers `(timestamp_unix, mode, [(src, dst)])` from `rename_history.jsonl`.
+pub fn load_last_transfer_batch(
+    history_path: &Path,
+) -> Result<Option<TransferBatchRecord>, String> {
     if !history_path.is_file() {
         return Ok(None);
     }
@@ -428,6 +587,11 @@ pub fn load_last_rename_batch(history_path: &Path) -> Result<Option<RenameBatchR
             Err(_) => continue,
         };
         let ts = val.get("timestamp_unix").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mode = match val.get("mode").and_then(|v| v.as_str()) {
+            Some("hardlink") => TransferMode::Hardlink,
+            Some("copy") => TransferMode::Copy,
+            _ => TransferMode::Move,
+        };
         let mut moves = Vec::new();
         if let Some(arr) = val.get("moves").and_then(|v| v.as_array()) {
             for entry in arr {
@@ -440,10 +604,34 @@ pub fn load_last_rename_batch(history_path: &Path) -> Result<Option<RenameBatchR
             }
         }
         if !moves.is_empty() {
-            return Ok(Some((ts, moves)));
+            return Ok(Some((ts, mode, moves)));
         }
     }
     Ok(None)
+}
+
+/// Load the most recent batch of moves `(timestamp_unix, [(src, dst)])` from `rename_history.jsonl`.
+pub fn load_last_rename_batch(history_path: &Path) -> Result<Option<RenameBatchRecord>, String> {
+    Ok(load_last_transfer_batch(history_path)?.map(|(ts, _, moves)| (ts, moves)))
+}
+
+/// Remove the target link/copy created in Hardlink/Copy mode only if the original source still exists.
+pub fn undo_transferred_target(orig_src: &Path, cur_dst: &Path) -> Result<bool, String> {
+    if !cur_dst.exists() {
+        return Ok(false);
+    }
+    if !orig_src.exists() {
+        return Err(format!(
+            "源文件已不存在，为防丢失已跳过移除目标: {}",
+            orig_src.display()
+        ));
+    }
+    if cur_dst.is_dir() {
+        fs::remove_dir_all(cur_dst).map_err(|e| format!("移除目标目录失败: {}", e))?;
+    } else {
+        fs::remove_file(cur_dst).map_err(|e| format!("移除目标副本失败: {}", e))?;
+    }
+    Ok(true)
 }
 
 /// Remove the last valid batch record from `rename_history.jsonl` after undo completes cleanly.

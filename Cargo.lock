@@ -73,6 +73,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
+name = "anitomy-ng"
+version = "1.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55bc3830b578d5d8c5c119b101f0b6a19210c0904e8a5bb936aad495b0f953e9"
+dependencies = [
+ "regex",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,8 +2377,9 @@ dependencies = [
 
 [[package]]
 name = "tmdb_renamer"
-version = "2.6.0"
+version = "3.0.0"
 dependencies = [
+ "anitomy-ng",
  "eframe",
  "egui_extras",
  "native-tls",

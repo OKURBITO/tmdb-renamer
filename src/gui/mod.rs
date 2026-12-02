@@ -17,7 +17,7 @@ use theme::{
 use win_shell::open_path_in_explorer;
 use worker::{ScanConfigSnapshot, WorkerMsg};
 
-use tmdb_renamer::config::{AppConfig, MediaTypePref, ScanMode, TmdbIdTagMode};
+use tmdb_renamer::config::{AppConfig, MediaTypePref, ScanMode, TmdbIdTagMode, TransferMode};
 use tmdb_renamer::parser_rules::{
     find_collision_map, load_last_rename_batch, norm_path_str, path_key, FolderPlan, ItemKind,
 };
@@ -332,9 +332,7 @@ impl RenamerApp {
                     tmdb_id: p.tmdb_id,
                     media_type: p.media_type,
                     title: p.display_title.clone(),
-                    original_title: String::new(),
-                    year: String::new(),
-                    overview: String::new(),
+                    ..TMDBMatch::default()
                 })
             } else {
                 None
@@ -494,6 +492,18 @@ impl eframe::App for RenamerApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut rule_tags: Vec<&str> = Vec::new();
+                            match self.cfg.transfer_mode {
+                                TransferMode::Hardlink => rule_tags.push("硬链接"),
+                                TransferMode::Copy => rule_tags.push("复制"),
+                                TransferMode::Move => {}
+                            }
+                            if !self.cfg.output_root_dir.trim().is_empty() {
+                                if self.cfg.enable_category_routing {
+                                    rule_tags.push("二级分类");
+                                } else {
+                                    rule_tags.push("指定输出库");
+                                }
+                            }
                             match self.cfg.id_tag_mode {
                                 TmdbIdTagMode::Emby => rule_tags.push("[tmdbid=]"),
                                 TmdbIdTagMode::Plex => rule_tags.push("{tmdb-}"),

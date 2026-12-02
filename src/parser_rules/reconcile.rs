@@ -1,24 +1,221 @@
+use crate::tmdb_client::{title_similarity, TvMeta};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use super::query::{path_key, sanitize_filename};
+use super::query::{clean_query_name, path_key, sanitize_filename};
 use super::{FolderPlan, ItemKind, RenameItem};
 
 type ParsedEpisodeTuple = (RenameItem, Option<(usize, usize, String, i32, i32)>);
 
+#[derive(Debug, Clone, Default)]
+pub struct ReconcileContext<'a> {
+    pub query: &'a str,
+    pub folder_name: &'a str,
+    pub year_hint: Option<&'a str>,
+    pub tv_meta: Option<&'a TvMeta>,
+}
+
+fn compact_norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+pub(crate) fn is_generic_season_name(name: &str) -> bool {
+    static RE_GEN_SEASON: OnceLock<Regex> = OnceLock::new();
+    let t = name.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let re = RE_GEN_SEASON
+        .get_or_init(|| Regex::new(r"(?i)^(?:Season\s*\d+|第\s*\d+\s*季|Specials|特别篇|OVA)$").unwrap());
+    re.is_match(t)
+}
+
+pub(crate) fn extract_arc_phrases(
+    query: &str,
+    folder_name: &str,
+    show_title: Option<&str>,
+    show_orig: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim();
+        if t.chars().count() >= 2 && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+
+    let (folder_q, _, _) = clean_query_name(folder_name);
+    for src in [query.trim(), folder_q.trim()] {
+        if src.is_empty() {
+            continue;
+        }
+        for sep in ["：", ": ", " - ", "——"] {
+            if let Some((_, rhs)) = src.split_once(sep) {
+                push(rhs);
+            }
+        }
+        if let Some((_, rhs)) = src.rsplit_once(' ') {
+            let rt = rhs.trim();
+            if rt.ends_with('篇') || rt.ends_with('章') || rt.ends_with("Arc") {
+                push(rt);
+            }
+        }
+        for base in [show_title, show_orig].into_iter().flatten() {
+            let bt = base.trim();
+            if !bt.is_empty() && src.len() > bt.len() {
+                if let Some(rest) = src.strip_prefix(bt) {
+                    let cleaned = rest.trim_start_matches(['：', ':', '-', ' ', '　', '—']);
+                    push(cleaned);
+                }
+            }
+        }
+        let matches_base = [show_title, show_orig]
+            .into_iter()
+            .flatten()
+            .any(|b| compact_norm(b) == compact_norm(src));
+        if !matches_base {
+            push(src);
+        }
+    }
+    out
+}
+
+/// Identify when a folder organized from local `Season 01` actually corresponds to a specific
+/// TMDB `Season >= 2` arc/sub-series (e.g. `死神：千年血战篇 (2022)` -> TMDB `死神 (2004)` Season 02).
+pub fn detect_target_arc_season(
+    ctx: &ReconcileContext<'_>,
+    season_names: &HashMap<i32, String>,
+    local_seasons: &BTreeSet<i32>,
+    local_total_eps: usize,
+) -> Option<i32> {
+    if !local_seasons.contains(&1) {
+        return None;
+    }
+
+    let show_title = ctx.tv_meta.map(|m| m.title.as_str());
+    let show_orig = ctx.tv_meta.map(|m| m.original_title.as_str());
+    let arc_phrases = extract_arc_phrases(ctx.query, ctx.folder_name, show_title, show_orig);
+    let hint_yr = ctx.year_hint.and_then(|s| s.trim().parse::<i32>().ok());
+    let show_yr = ctx
+        .tv_meta
+        .and_then(|m| m.year.trim().parse::<i32>().ok())
+        .or_else(|| {
+            ctx.tv_meta
+                .and_then(|m| m.season_details.get(&1))
+                .and_then(|d| d.year.trim().parse::<i32>().ok())
+        });
+    let year_shift_from_s1 = matches!((hint_yr, show_yr), (Some(hy), Some(sy)) if (hy - sy).abs() >= 2);
+
+    if arc_phrases.is_empty() && !year_shift_from_s1 {
+        return None;
+    }
+
+    let mut candidate_seasons: BTreeSet<i32> = season_names.keys().copied().filter(|&k| k >= 2).collect();
+    if let Some(meta) = ctx.tv_meta {
+        candidate_seasons.extend(meta.season_details.keys().copied().filter(|&k| k >= 2));
+    }
+
+    let mut best: Option<(i32, f32, bool)> = None;
+    for s_num in candidate_seasons {
+        let s_name = ctx
+            .tv_meta
+            .and_then(|m| m.season_details.get(&s_num))
+            .map(|d| d.name.as_str())
+            .filter(|n| !n.is_empty())
+            .or_else(|| season_names.get(&s_num).map(|n| n.as_str()))
+            .unwrap_or("");
+        let s_yr = ctx
+            .tv_meta
+            .and_then(|m| m.season_details.get(&s_num))
+            .and_then(|d| d.year.trim().parse::<i32>().ok());
+        let s_ep_count = ctx
+            .tv_meta
+            .and_then(|m| m.season_details.get(&s_num))
+            .map(|d| d.episode_count)
+            .unwrap_or(0);
+
+        if s_ep_count > 0 && local_total_eps > s_ep_count + 4 {
+            continue;
+        }
+
+        let mut name_sim = 0.0_f32;
+        if !is_generic_season_name(s_name) {
+            let s_comp = compact_norm(s_name);
+            for phrase in &arc_phrases {
+                let mut sim = title_similarity(phrase, s_name);
+                let p_comp = compact_norm(phrase);
+                if p_comp.chars().count() >= 2
+                    && s_comp.chars().count() >= 2
+                    && (p_comp.contains(&s_comp) || s_comp.contains(&p_comp))
+                {
+                    let ratio = (p_comp.chars().count().min(s_comp.chars().count()) as f32)
+                        / (p_comp.chars().count().max(s_comp.chars().count()) as f32);
+                    sim = sim.max(0.60 + 0.35 * ratio);
+                }
+                if sim > name_sim {
+                    name_sim = sim;
+                }
+            }
+        }
+
+        let year_matches_s = matches!((hint_yr, s_yr), (Some(hy), Some(sy)) if (hy - sy).abs() <= 1);
+        let year_clashes_s = matches!((hint_yr, s_yr), (Some(hy), Some(sy)) if (hy - sy).abs() >= 3);
+
+        let strong_name = name_sim >= 0.70 && !year_clashes_s;
+        let strong_year = year_shift_from_s1 && year_matches_s && (!arc_phrases.is_empty() || s_ep_count == 0 || local_total_eps <= s_ep_count);
+        if !strong_name && !strong_year {
+            continue;
+        }
+
+        let score = name_sim
+            + if year_matches_s { 0.35 } else { 0.0 }
+            + if s_ep_count > 0 && local_total_eps <= s_ep_count { 0.05 } else { 0.0 };
+        if best.map(|(_, bs, _)| score > bs).unwrap_or(true) {
+            best = Some((s_num, score, strong_name || year_matches_s));
+        }
+    }
+
+    best.map(|(s, _, _)| s)
+}
+
+pub fn reconcile_tv_episodes<FS, FE>(
+    items: Vec<RenameItem>,
+    seasons_fetcher: FS,
+    season_fetcher: FE,
+    tmdb_id: i64,
+) -> (Vec<RenameItem>, Vec<String>, Option<String>)
+where
+    FS: FnMut(i64) -> Result<HashMap<i32, String>, String>,
+    FE: FnMut(i64, i32) -> Result<HashMap<i32, String>, String>,
+{
+    reconcile_tv_episodes_with_ctx(
+        items,
+        seasons_fetcher,
+        season_fetcher,
+        tmdb_id,
+        &ReconcileContext::default(),
+    )
+}
+
 /// Align multi-season episode numbers and drifted seasons using TMDB metadata:
 /// - For seasonal TMDB series (seasons starting at E01), subtracts continuous absolute offsets
 ///   when local Season 2+ continues from Season 1's max episode.
+/// - For sub-arc folders folded into a later TMDB Season (e.g. `死神：千年血战篇 (2022)` -> `死神` S02),
+///   relocates local cours sequentially into the target TMDB Season's episode range.
 /// - For continuous-numbered TMDB series (e.g. One Piece where S02 starts at 62, S21 starts at 892),
 ///   keeps continuous episode numbers intact and relocates episodes whose local Season folder drifted
 ///   into the unique matching TMDB Season.
-pub fn reconcile_tv_episodes<FS, FE>(
+pub fn reconcile_tv_episodes_with_ctx<FS, FE>(
     items: Vec<RenameItem>,
     mut seasons_fetcher: FS,
     mut season_fetcher: FE,
     tmdb_id: i64,
+    ctx: &ReconcileContext<'_>,
 ) -> (Vec<RenameItem>, Vec<String>, Option<String>)
 where
     FS: FnMut(i64) -> Result<HashMap<i32, String>, String>,
@@ -82,24 +279,97 @@ where
         return (out, cols, None);
     }
 
-    let (tmdb_seasons, has_tmdb_s0): (Vec<i32>, bool) = match seasons_fetcher(tmdb_id) {
-        Ok(map) => {
-            let has_s0 = map.contains_key(&0);
-            let mut ks: Vec<i32> = map.keys().copied().filter(|&k| k > 0).collect();
-            ks.sort_unstable();
-            (ks, has_s0)
-        }
-        Err(_) => {
-            let out: Vec<RenameItem> = parsed.into_iter().map(|(it, _)| it).collect();
-            let cols = find_item_collisions(&out);
-            return (out, cols, None);
-        }
-    };
+    let (season_names_map, tmdb_seasons, has_tmdb_s0): (HashMap<i32, String>, Vec<i32>, bool) =
+        match seasons_fetcher(tmdb_id) {
+            Ok(map) => {
+                let has_s0 = map.contains_key(&0);
+                let mut ks: Vec<i32> = map.keys().copied().filter(|&k| k > 0).collect();
+                ks.sort_unstable();
+                (map, ks, has_s0)
+            }
+            Err(_) => {
+                let out: Vec<RenameItem> = parsed.into_iter().map(|(it, _)| it).collect();
+                let cols = find_item_collisions(&out);
+                return (out, cols, None);
+            }
+        };
+
+    let local_total_eps: usize = season_eps
+        .values()
+        .map(|eps| eps.iter().copied().collect::<HashSet<_>>().len())
+        .sum();
+    let target_arc_season =
+        detect_target_arc_season(ctx, &season_names_map, &local_seasons, local_total_eps);
 
     let mut tmdb_ep_maps: HashMap<i32, HashMap<i32, String>> = HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut target_map: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
 
-    for &s_num in &local_seasons {
+    if let Some(arc_s) = target_arc_season {
+        match season_fetcher(tmdb_id, arc_s) {
+            Ok(m_arc) => {
+                let mut tmdb_eps: Vec<i32> = m_arc.keys().copied().filter(|&k| k > 0).collect();
+                tmdb_eps.sort_unstable();
+                if !tmdb_eps.is_empty() {
+                    let mut unique_check: HashSet<i32> = HashSet::new();
+                    let mut no_cross_cour_dup = true;
+                    let mut all_already_present = true;
+                    for eps in season_eps.values() {
+                        let cour_set: HashSet<i32> = eps.iter().copied().collect();
+                        for ep_int in cour_set {
+                            if !unique_check.insert(ep_int) {
+                                no_cross_cour_dup = false;
+                            }
+                            if !m_arc.contains_key(&ep_int) {
+                                all_already_present = false;
+                            }
+                        }
+                    }
+
+                    if no_cross_cour_dup && all_already_present {
+                        for (&s_num, eps) in &season_eps {
+                            for &ep_int in eps {
+                                target_map.insert((s_num, ep_int), (arc_s, ep_int));
+                            }
+                        }
+                    } else {
+                        let mut cum_offset = 0i32;
+                        for (cour_idx, (&s_num, eps)) in season_eps.iter().enumerate() {
+                            let mut distinct: Vec<i32> = eps.to_vec();
+                            distinct.sort_unstable();
+                            distinct.dedup();
+                            if distinct.is_empty() {
+                                continue;
+                            }
+                            let mn = distinct[0];
+                            let mx = *distinct.last().unwrap();
+                            let cour_base = if cour_idx == 0 || mn <= cum_offset {
+                                let base = cum_offset;
+                                cum_offset += mx;
+                                base
+                            } else {
+                                cum_offset = cum_offset.max(mx);
+                                0
+                            };
+                            for ep_int in distinct {
+                                let seq_ep = cour_base + ep_int;
+                                let mapped = tmdb_eps
+                                    .get((seq_ep - 1).max(0) as usize)
+                                    .copied()
+                                    .unwrap_or_else(|| {
+                                        let last = tmdb_eps.last().copied().unwrap_or(0);
+                                        last + (seq_ep - tmdb_eps.len() as i32)
+                                    });
+                                target_map.insert((s_num, ep_int), (arc_s, mapped));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("Season {:02} 集列表获取失败: {}", arc_s, e)),
+        }
+    } else {
+        for &s_num in &local_seasons {
         if tmdb_seasons.contains(&s_num) {
             match season_fetcher(tmdb_id, s_num) {
                 Ok(m) => {
@@ -133,8 +403,6 @@ where
     let tmdb_is_continuous = tmdb_ep_maps
         .iter()
         .any(|(&ts, m)| ts > 1 && m.keys().copied().min().unwrap_or(1) > 1);
-
-    let mut target_map: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
 
     if !tmdb_is_continuous {
         let mut prev_local_max = 0;
@@ -338,6 +606,7 @@ where
                 }
             }
         }
+    }
     }
 
     let mut out = Vec::with_capacity(parsed.len());
@@ -646,4 +915,182 @@ where
 
     let cols = find_item_collisions(&out);
     (out, cols, None)
+}
+
+/// Resolve date-named TV files (`YYYY-MM-DD` / `YYYYMMDD`) against TMDB episode `air_date` metadata
+/// into canonical `Season XX/<Show> SxxExx<ext>` targets.
+pub fn resolve_air_date_episodes<FD>(
+    mut items: Vec<RenameItem>,
+    show_base_title: &str,
+    season_nums: &[i32],
+    mut details_fetcher: FD,
+) -> Vec<RenameItem>
+where
+    FD: FnMut(i32) -> Result<Vec<crate::tmdb_client::EpisodeDetail>, String>,
+{
+    static RE_HAS_SXE: OnceLock<Regex> = OnceLock::new();
+    let re_sxe = RE_HAS_SXE.get_or_init(|| Regex::new(r"S\d{2}E\d{2,4}").unwrap());
+
+    let mut date_indices: Vec<(usize, String)> = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        if it.kind != ItemKind::Main {
+            continue;
+        }
+        let dst_bn = it.dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if re_sxe.is_match(dst_bn) {
+            continue;
+        }
+        let src_bn = it.src.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(ad) = super::episode::extract_air_date(dst_bn)
+            .or_else(|| super::episode::extract_air_date(src_bn))
+        {
+            date_indices.push((idx, ad));
+        }
+    }
+    if date_indices.is_empty() || season_nums.is_empty() {
+        return items;
+    }
+
+    let mut air_map: HashMap<String, (i32, i32)> = HashMap::new();
+    for &s_num in season_nums {
+        if let Ok(eps) = details_fetcher(s_num) {
+            for ep in eps {
+                if !ep.air_date.is_empty() {
+                    air_map
+                        .entry(ep.air_date)
+                        .or_insert((ep.season_number, ep.episode_number));
+                }
+            }
+        }
+    }
+    if air_map.is_empty() {
+        return items;
+    }
+
+    let safe_base = super::query::strip_year_suffix(&sanitize_filename(show_base_title, 160));
+    let mut changed = false;
+    for (idx, ad) in date_indices {
+        let Some(&(s_num, ep_num)) = air_map.get(&ad) else {
+            continue;
+        };
+        let it = &mut items[idx];
+        let src_bn = it.src.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let (stem, full_ext) = super::query::split_media_ext(src_bn);
+        let ver_suffix = super::episode::extract_version_tag(&stem);
+        let part_tag = super::episode::extract_part_tag(src_bn);
+        let dst_bn = it.dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let (_, dst_ext) = super::query::split_media_ext(dst_bn);
+        let use_ext = if dst_ext.is_empty() { &full_ext } else { &dst_ext };
+
+        let new_bn = format!(
+            "{} S{:02}E{:02}{}{}{}",
+            safe_base, s_num, ep_num, part_tag, ver_suffix, use_ext
+        );
+        if let Some(d_dir) = it.dst.parent() {
+            let show_root = d_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|sf| sf.starts_with("Season "))
+                .and_then(|_| d_dir.parent())
+                .unwrap_or(d_dir);
+            it.dst = show_root.join(format!("Season {:02}", s_num)).join(new_bn);
+            changed = true;
+        }
+    }
+
+    if changed {
+        super::sync_episode_metadata_names(&mut items);
+    }
+    items
+}
+
+/// Align local `(S, E)` items against a TMDB Episode Group (e.g. DVD order or Absolute order),
+/// rewriting matched items to canonical TMDB `(aired_season, aired_episode)` coordinates.
+/// Returns `Some(rewritten)` only when at least 70% of local `S>=1` episodes match and zero collisions result.
+pub fn reconcile_with_episode_group(
+    items: &[RenameItem],
+    entries: &[crate::tmdb_client::EpisodeGroupEntry],
+) -> Option<Vec<RenameItem>> {
+    if entries.is_empty() || items.is_empty() {
+        return None;
+    }
+    static RE_TOK: OnceLock<Regex> = OnceLock::new();
+    let re_tok =
+        RE_TOK.get_or_init(|| Regex::new(r"S(\d{2})E(\d{2,4})(\.\d)?(?:-E(\d{2,4}))?").unwrap());
+
+    let group_map: HashMap<(i32, i32), &crate::tmdb_client::EpisodeGroupEntry> = entries
+        .iter()
+        .map(|e| ((e.group_season, e.group_episode), e))
+        .collect();
+
+    let single_abs_group = entries.iter().all(|e| e.group_season == 1);
+    let mut local_total = 0usize;
+    let mut matched = 0usize;
+    let mut changed_any = false;
+
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        if it.kind != ItemKind::Main {
+            out.push(it.clone());
+            continue;
+        }
+        let bn = it.dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(c) = re_tok.captures(bn) else {
+            out.push(it.clone());
+            continue;
+        };
+        let (Ok(s_num), Ok(ep_int)) = (c[1].parse::<i32>(), c[2].parse::<i32>()) else {
+            out.push(it.clone());
+            continue;
+        };
+        let dec = c.get(3).map(|m| m.as_str()).unwrap_or("");
+        if s_num < 1 || !dec.is_empty() {
+            out.push(it.clone());
+            continue;
+        }
+        local_total += 1;
+        let hit = group_map
+            .get(&(s_num, ep_int))
+            .or_else(|| if single_abs_group { group_map.get(&(1, ep_int)) } else { None });
+        if let Some(entry) = hit {
+            matched += 1;
+            let new_s = entry.aired_season;
+            let new_ep = entry.aired_episode;
+            if new_s != s_num || new_ep != ep_int {
+                changed_any = true;
+                let full = c.get(0).unwrap();
+                let new_tok = format!("S{:02}E{:02}", new_s, new_ep);
+                let new_bn = format!("{}{}{}", &bn[..full.start()], new_tok, &bn[full.end()..]);
+                let old_s_folder = format!("Season {:02}", s_num);
+                let new_s_folder = format!("Season {:02}", new_s);
+                let new_dst = match (
+                    it.dst.parent(),
+                    it.dst.parent().and_then(|d| d.parent()),
+                    it.dst.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+                ) {
+                    (Some(_), Some(show_root), Some(sf)) if sf == old_s_folder => {
+                        show_root.join(new_s_folder).join(&new_bn)
+                    }
+                    (Some(dir), _, _) => dir.join(&new_bn),
+                    _ => PathBuf::from(&new_bn),
+                };
+                out.push(RenameItem {
+                    src: it.src.clone(),
+                    dst: new_dst,
+                    kind: it.kind.clone(),
+                });
+                continue;
+            }
+        }
+        out.push(it.clone());
+    }
+
+    if local_total == 0 || !changed_any || matched * 10 < local_total * 7 {
+        return None;
+    }
+    super::sync_episode_metadata_names(&mut out);
+    if !find_item_collisions(&out).is_empty() {
+        return None;
+    }
+    Some(out)
 }

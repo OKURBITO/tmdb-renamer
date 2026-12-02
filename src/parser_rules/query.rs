@@ -1,10 +1,177 @@
-use crate::config::MediaTypePref;
+use crate::config::{MediaType, MediaTypePref};
 use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::episode::{detect_season_in_text, extract_episode_range};
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExplicitMediaIds {
+    pub tmdb_id: Option<i64>,
+    pub tmdb_type_hint: Option<MediaType>,
+    pub imdb_id: Option<String>,
+}
+
+impl ExplicitMediaIds {
+    pub fn merge_missing(&mut self, other: &ExplicitMediaIds) {
+        if self.tmdb_id.is_none() {
+            self.tmdb_id = other.tmdb_id;
+        }
+        if self.tmdb_type_hint.is_none() {
+            self.tmdb_type_hint = other.tmdb_type_hint;
+        }
+        if self.imdb_id.is_none() {
+            self.imdb_id = other.imdb_id.clone();
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.tmdb_id.is_some() || self.imdb_id.is_some()
+    }
+}
+
+/// Extract explicit `tmdbid` (`[tmdbid=123]`, `{tmdb-123}`) and IMDb ID (`tt1234567`) from a name or path.
+pub fn extract_explicit_ids(text: &str) -> ExplicitMediaIds {
+    static RE_TMDB_ID: OnceLock<Regex> = OnceLock::new();
+    static RE_IMDB_ID: OnceLock<Regex> = OnceLock::new();
+
+    let re_t = RE_TMDB_ID.get_or_init(|| {
+        Regex::new(r"(?i)(?:[\[\(\{【（]|^|[\s._-])tmdb(?:[\s._-]*id)?\s*[:=\-]\s*(\d{1,10})(?:[\]\)\}】）]|[^0-9]|$)").unwrap()
+    });
+    let re_i = RE_IMDB_ID.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(tt\d{7,9})(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+
+    let tmdb_id = re_t
+        .captures(text)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .filter(|&v| v > 0);
+    let imdb_id = re_i.captures(text).map(|c| c[1].to_ascii_lowercase());
+
+    ExplicitMediaIds {
+        tmdb_id,
+        tmdb_type_hint: None,
+        imdb_id,
+    }
+}
+
+/// Extract `<tmdbid>`, `<imdbid>`, and `<uniqueid type="tmdb|imdb">` from Kodi/Emby/Jellyfin `.nfo` XML.
+pub fn parse_nfo_ids(nfo_text: &str) -> ExplicitMediaIds {
+    static RE_ROOT_TV: OnceLock<Regex> = OnceLock::new();
+    static RE_ROOT_MOVIE: OnceLock<Regex> = OnceLock::new();
+    static RE_TAG_TMDB: OnceLock<Regex> = OnceLock::new();
+    static RE_TAG_IMDB: OnceLock<Regex> = OnceLock::new();
+    static RE_UID_TMDB: OnceLock<Regex> = OnceLock::new();
+    static RE_UID_IMDB: OnceLock<Regex> = OnceLock::new();
+
+    let tmdb_type_hint = if RE_ROOT_TV
+        .get_or_init(|| Regex::new(r"(?i)<\s*tvshow\b").unwrap())
+        .is_match(nfo_text)
+    {
+        Some(MediaType::Tv)
+    } else if RE_ROOT_MOVIE
+        .get_or_init(|| Regex::new(r"(?i)<\s*movie\b").unwrap())
+        .is_match(nfo_text)
+    {
+        Some(MediaType::Movie)
+    } else {
+        None
+    };
+
+    let tmdb_id = RE_UID_TMDB
+        .get_or_init(|| {
+            Regex::new(r#"(?is)<\s*uniqueid\b[^>]*type\s*=\s*["']tmdb["'][^>]*>\s*(\d{1,10})\s*</\s*uniqueid\s*>"#).unwrap()
+        })
+        .captures(nfo_text)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .or_else(|| {
+            RE_TAG_TMDB
+                .get_or_init(|| Regex::new(r"(?is)<\s*tmdbid\s*>\s*(\d{1,10})\s*</\s*tmdbid\s*>").unwrap())
+                .captures(nfo_text)
+                .and_then(|c| c[1].parse::<i64>().ok())
+        })
+        .filter(|&v| v > 0);
+
+    let imdb_id = RE_UID_IMDB
+        .get_or_init(|| {
+            Regex::new(r#"(?is)<\s*uniqueid\b[^>]*type\s*=\s*["']imdb["'][^>]*>\s*(tt\d{7,9})\s*</\s*uniqueid\s*>"#).unwrap()
+        })
+        .captures(nfo_text)
+        .map(|c| c[1].to_ascii_lowercase())
+        .or_else(|| {
+            RE_TAG_IMDB
+                .get_or_init(|| Regex::new(r"(?is)<\s*(?:imdbid|imdb_id)\s*>\s*(tt\d{7,9})\s*</\s*(?:imdbid|imdb_id)\s*>").unwrap())
+                .captures(nfo_text)
+                .map(|c| c[1].to_ascii_lowercase())
+        });
+
+    ExplicitMediaIds {
+        tmdb_id,
+        tmdb_type_hint,
+        imdb_id,
+    }
+}
+
+/// Inspect folder/file names and top-level `.nfo` files (`tvshow.nfo`, `movie.nfo`, `<stem>.nfo`) for explicit IDs.
+pub fn extract_explicit_ids_from_target(
+    src_dirs: &[PathBuf],
+    src_files: &[PathBuf],
+    raw_hint: &str,
+) -> ExplicitMediaIds {
+    let mut ids = extract_explicit_ids(raw_hint);
+    for fp in src_files.iter().take(4) {
+        if let Some(name) = fp.file_name().and_then(|s| s.to_str()) {
+            ids.merge_missing(&extract_explicit_ids(name));
+        }
+        let stem_nfo = fp.with_extension("nfo");
+        if stem_nfo.is_file() {
+            if let Ok(text) = fs::read_to_string(&stem_nfo) {
+                ids.merge_missing(&parse_nfo_ids(&text));
+            }
+        }
+        if ids.tmdb_id.is_some() && ids.imdb_id.is_some() {
+            return ids;
+        }
+    }
+
+    for sd in src_dirs.iter().take(4) {
+        if let Some(name) = sd.file_name().and_then(|s| s.to_str()) {
+            ids.merge_missing(&extract_explicit_ids(name));
+        }
+        for fixed_nfo in ["tvshow.nfo", "movie.nfo"] {
+            let p = sd.join(fixed_nfo);
+            if p.is_file() {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    ids.merge_missing(&parse_nfo_ids(&text));
+                }
+            }
+        }
+        if !ids.has_any() {
+            if let Ok(rd) = fs::read_dir(sd) {
+                for entry in rd.flatten().take(24) {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("nfo"))
+                    {
+                        if let Ok(text) = fs::read_to_string(&p) {
+                            ids.merge_missing(&parse_nfo_ids(&text));
+                            if ids.has_any() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ids.tmdb_id.is_some() && ids.imdb_id.is_some() {
+            break;
+        }
+    }
+    ids
+}
+
+use super::episode::{detect_season_in_text, is_disc_root};
 
 pub const VIDEO_EXT: &[&str] = &[".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv"];
 pub const SUB_EXT: &[&str] = &[
@@ -179,8 +346,127 @@ fn unwrap_or_strip_leading_groups(input: &str) -> String {
     s
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnitomyHint {
+    pub title: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<String>,
+    pub episode_end: Option<i32>,
+    pub year: Option<String>,
+    pub release_group: Option<String>,
+}
+
+/// Parse complex multi-bracket anime filenames/folder names using `anitomy-ng`.
+pub fn parse_with_anitomy(input: &str) -> AnitomyHint {
+    let elements = anitomy_ng::parse(input, anitomy_ng::Options::default());
+    let mut hint = AnitomyHint::default();
+    let mut eps: Vec<String> = Vec::new();
+    for el in elements {
+        let val = el.value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match el.kind {
+            anitomy_ng::ElementKind::Title if hint.title.is_none() => {
+                hint.title = Some(val.to_string());
+            }
+            anitomy_ng::ElementKind::Season if hint.season.is_none() => {
+                if let Ok(s) = val.parse::<i32>() {
+                    hint.season = Some(s);
+                }
+            }
+            anitomy_ng::ElementKind::Episode => {
+                eps.push(val.to_string());
+            }
+            anitomy_ng::ElementKind::Year if hint.year.is_none() => {
+                if let Ok(y) = val.parse::<i32>() {
+                    if is_plausible_release_year(y) {
+                        hint.year = Some(val.to_string());
+                    }
+                }
+            }
+            anitomy_ng::ElementKind::ReleaseGroup if hint.release_group.is_none() => {
+                hint.release_group = Some(val.to_string());
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = eps.first() {
+        let stripped = first
+            .split(['v', 'V'])
+            .next()
+            .unwrap_or(first)
+            .trim()
+            .to_string();
+        if let Some((a, b)) = stripped.split_once('-').or_else(|| stripped.split_once('~')) {
+            hint.episode = Some(a.trim().to_string());
+            hint.episode_end = b.trim().parse::<i32>().ok();
+        } else {
+            hint.episode = Some(stripped);
+            if eps.len() >= 2 {
+                hint.episode_end = eps[1]
+                    .split(['v', 'V'])
+                    .next()
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+            }
+        }
+    }
+    hint
+}
+
+/// Apply configured `ignore_patterns` and `replace_rules` to raw names before query cleaning.
+pub fn apply_custom_text_rules(raw: &str, rules: &crate::config::CustomRules) -> String {
+    let mut s = raw.to_string();
+    for pat in &rules.ignore_patterns {
+        let p = pat.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let explicit_re = p
+            .strip_prefix("regex:")
+            .or_else(|| p.strip_prefix("re:"))
+            .map(|r| r.trim());
+        let auto_re = p.contains('\\')
+            || p.starts_with('^')
+            || p.ends_with('$')
+            || p.contains(".*")
+            || p.contains(".+");
+        if let Some(re_str) = explicit_re {
+            if let Ok(re) = Regex::new(re_str) {
+                s = re.replace_all(&s, " ").to_string();
+            }
+        } else if auto_re {
+            if let Ok(re) = Regex::new(p) {
+                s = re.replace_all(&s, " ").to_string();
+            }
+        } else if let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(p))) {
+            s = re.replace_all(&s, " ").to_string();
+        }
+    }
+    for (from, to) in &rules.replace_rules {
+        let f = from.trim();
+        if f.is_empty() {
+            continue;
+        }
+        if s.contains(f) {
+            s = s.replace(f, to);
+        } else if let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(f))) {
+            s = re.replace_all(&s, to.as_str()).to_string();
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaTypePref) {
+    clean_query_name_inner(folder_name, true)
+}
+
+fn clean_query_name_inner(
+    folder_name: &str,
+    allow_anitomy: bool,
+) -> (String, Option<String>, MediaTypePref) {
     static RE_MOVIE_WORD: OnceLock<Regex> = OnceLock::new();
+    static RE_CAT_PREFIX: OnceLock<Regex> = OnceLock::new();
     static RE_BRACKET_YEAR: OnceLock<Regex> = OnceLock::new();
     static RE_PLAIN_YEAR: OnceLock<Regex> = OnceLock::new();
     static RE_BANNER: OnceLock<Regex> = OnceLock::new();
@@ -191,7 +477,28 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     static RE_TRAIL_YEAR: OnceLock<Regex> = OnceLock::new();
     static RE_TRAIL_GROUP: OnceLock<Regex> = OnceLock::new();
 
-    let orig = folder_name.trim();
+    let stripped_zw: String = folder_name
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
+        .collect();
+    let trimmed_raw = stripped_zw.trim();
+    let (without_ext, ext_found) = split_media_ext(trimmed_raw);
+    let orig_owned = if !ext_found.is_empty() && is_media_filename(trimmed_raw) {
+        without_ext
+    } else {
+        trimmed_raw.to_string()
+    };
+    let orig_no_cat = RE_CAT_PREFIX
+        .get_or_init(|| {
+            Regex::new(
+                r"^(?:国漫|日漫|美剧|韩剧|日剧|英剧|港剧|台剧|国产剧|电视剧|电影|动画|动漫|纪录片|综艺)[：:]\s*",
+            )
+            .unwrap()
+        })
+        .replace(&orig_owned, "")
+        .trim()
+        .to_string();
+    let orig = orig_no_cat.as_str();
     let orig_lower = orig.to_lowercase();
     let re_movie = RE_MOVIE_WORD
         .get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])movie(?:[^A-Za-z]|$)").unwrap());
@@ -243,12 +550,12 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     let re_banner = RE_BANNER.get_or_init(|| Regex::new(r"[★☆🔥💥🎬🌟][^★☆🔥💥🎬🌟]{1,30}[★☆🔥💥🎬🌟]").unwrap());
     let tech_inner = concat!(
         r"(?:",
-        r"1080p?|2160p?|720p?|480p?|4K|1920[xX]1080|3840[xX]2160|1280[xX]720|BDRip|BDMV|BluRay|Blu-?Ray|WEB-?DL|WEBRip|HDTV|",
+        r"1080p?|2160p?|720p?|480p?|HD1080|HD720|4K|1920[xX]1080|3840[xX]2160|1280[xX]720|BDRip|BDMV|BluRay|Blu-?Ray|WEB-?DL|WEBRip|HDTV|",
         r"HEVC|x\.?265|x\.?264|H\.?265|H\.?264|AV1|AVC|FLAC|Opus|AAC|DTS|DDP\d?|DD-?AC3|AC3|CRF\d+|",
-        r"字幕|全\d+[集回期话]|简日双语|简繁日?内封|简繁外挂|简繁内嵌|简繁|简体内嵌|繁体内嵌|内封|招募|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
-        r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|更多资源|防失联|公众号|\d{1,2}月新番|",
+        r"字幕|全?\d+[集回期话]全?|附全系列|简日双语|简繁日?内封|简繁外挂|简繁内嵌|简繁|简体内嵌|繁体内嵌|内封|招募|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
+        r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|环绕声|次世代|音轨|更多资源|防失联|公众号|\d{1,2}月新番|",
         r"tmdbid\s*=|tmdb\s*-|",
-        r"\bCHS\b|\bCHT\b|\bJPSC\b|\bJPTC\b|\bCHSJP\b|\bCHTJP\b|\bSC\b|\bTC\b|\bJAP\b|\bJPN\b|\bENG\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
+        r"\bCHS\b|\bCHT\b|\bJPSC\b|\bJPTC\b|\bCHSJP\b|\bCHTJP\b|\bSC\b|\bTC\b|\bJAP\b|\bJPN\b|\bENG\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bAMZN\b|\bDSNP\b|\bABEMA\b|\bWETV\b|\bDisney\+|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
         r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|VOSTFR|SUBFRENCH",
         r")"
     );
@@ -265,7 +572,8 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     let re_bexact = RE_BRACKET_EXACT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)[\[\(【（]\s*(?:",
-            r"(?:简体|繁体|中字|国语|粤语|日语|韩语)|",
+            r"(?:简体|繁体|中字|国语|粤语|日语|韩语|CR|NF)|",
+            r"\d+(?:\.\d+)?\s*[GMKT]B?|",
             r"\d{1,3}\s*[-~]\s*\d{1,3}(?:\s*\+\s*(?:OVA|OAD|SP\d*|Movie))?(?:\s*合集)?|",
             r"(?:S\d+(?:\s*\+\s*S\d+)*(?:\s*\+\s*Movie)?\s*)?(?:MOVIE|OVA|OAD|WEB)?\s*(?:Reseed\s*)?(?:V\d+\s*)?(?:Fin|Batch)|",
             r"[0-9A-Fa-f]{8}",
@@ -321,15 +629,21 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     s = dot_cleaned;
 
     static RE_CJK_ATTACH_CUT: OnceLock<Regex> = OnceLock::new();
+    static RE_GENRE_TAIL: OnceLock<Regex> = OnceLock::new();
     let re_scut = RE_SEASON_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s+(?:",
+            r"-\s+\d{1,4}(?:\.\d)?(?:v\d+)?(?:\s|$)|",
             r"S\d{1,2}(?:[-~]S?\d{1,2})?(?:E\d{1,4})?|",
             r"(?:EP|Episode)\.?\s*\d{1,4}(?:\s*[-~]\s*(?:EP?)?\d{1,4})?|E\d{1,4}(?:\s*[-~]\s*E?\d{1,4})?|",
             r"Season\s*\d{1,2}(?:\b|[^0-9A-Za-z]|$)|\d{1,2}(?:st|nd|rd|th)\s+Season\b|",
             r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季期部]|",
-            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季期部]|",
-            r"全[一二三四五六七八九十\d]+[季期部]|",
+            r"第[〇零一二三四五六七八九十百\d]+[集话話回]|",
+            r"完结季|最终季|年番\d*|",
+            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*(?:[季部]|合集)|",
+            r"全[一二三四五六七八九十\d]+[季部]|",
+            r"(?:[一二三四五六七八九十两\d]+部)?(?:典藏版|完整版|精校版)?合集(?:典藏版)?|",
+            r"系列(?:[一二三四五六七八九十两\d]+部)?(?:合集)?|",
             r"TV\s*\+",
             r").*$"
         ))
@@ -338,7 +652,7 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     let re_tcut = RE_TECH_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:^|\s)(?:",
-            r"(?:2160p|1080p|720p|480p|4K|UHD|IMAX)(?:[^A-Za-z0-9]|$)|",
+            r"(?:2160p|1080p|720p|480p|HD1080|HD720|HD480|4K(?:HQ|HDR|DV|UHD|[0-9]*FPS)?|UHD|IMAX)(?:[^A-Za-z0-9]|$)|",
             r"(?:BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WEBRip|HDRip|DVDRip|Remux|BD|",
             r"HEVC|x265|x264|H265|H264|AV1|AVC|(?:10|8)-?bit|Ma10p|Hi10p|HDR|HDR10|DV|DoVi|",
             r"FLAC|Opus[\s._-]*\d+(?:\.\d)?|AAC|DTS|DTS-HD|TrueHD|AC3|DDP\d?|LPCM|CRF\d+|TVA|\d{2,3}fps|",
@@ -346,11 +660,11 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
             r"REPACK|PROPER|REMASTERED|EXTENDED|UNRATED|THEATRICAL|DIRECTORS?[\s.]?CUT|CRITERION|CC|",
             r"Black\s+and\s+Chrome\s+Edition|",
             r"Episodes?\s+\d+(?:\s*[-~]\s*\d+)?|Ep\.?\s*\d+\s*[-~]\s*\d+|",
-            r"Complete|Batch|Fin|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?)\b|",
+            r"Complete|Batch|Fin|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?|and\s+CMs)\b|",
             r"HD(?:国语|粤语|中字|高清)|",
-            r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
+            r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|杜比音效|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
             r"(?:国语|国英|国粤|韩语|日语|中英|中文字幕|内封).*$|",
-            r"全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*集|全集",
+            r"全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*[集期话]|全集",
             r").*$"
         ))
         .unwrap()
@@ -359,18 +673,28 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
         Regex::new(concat!(
             r"(?i)([\p{Han}])(?:",
             r"第[一二三四五六七八九十\d]+[季期部]|",
-            r"4K|2160p|1080p|720p|480p|UHD|IMAX|BD|HDR|HD(?:国语|粤语|中字|高清|修复版?)|",
+            r"系列(?:[一二三四五六七八九十两\d]+部)?(?:合集)?|两部合集|(?:[一二三四五六七八九十两\d]+部)合集|完结季|最终季|年番\d*|",
+            r"4K(?:HQ|HDR|DV|UHD|[0-9]*FPS)?|2160p|1080p|720p|480p|UHD|IMAX|BD|HDR|HD(?:国语|粤语|中字|高清|修复版?)|",
             r"杜比视界|臻彩(?:MAX)?|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|纯净版|高清修复|全\s*\d+\s*[集回期话]|全集",
             r").*$"
         ))
         .unwrap()
     });
-    let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"(?:\s+|-)((?:19|20)\d{2})\s*$").unwrap());
-    let re_tgrp = RE_TRAIL_GROUP.get_or_init(|| Regex::new(r"\s+-[A-Za-z0-9_]+$").unwrap());
+    let re_genre_tail = RE_GENRE_TAIL.get_or_init(|| {
+        Regex::new(
+            r"\s+(?:剧情|喜剧|动作|科幻|动画|悬疑|惊悚|恐怖|犯罪|爱情|奇幻|冒险|古装|家庭|历史|战争|武侠|传记)(?:\s+(?:剧情|喜剧|动作|科幻|动画|悬疑|惊悚|恐怖|犯罪|爱情|奇幻|冒险|古装|家庭|历史|战争|武侠|传记))+.*$",
+        )
+        .unwrap()
+    });
 
     s = re_scut.replace(&s, "").to_string();
     s = re_tcut.replace(&s, "").to_string();
     s = re_cjk_cut.replace(&s, "$1").to_string();
+    if bracket_yr.is_some() {
+        s = re_genre_tail.replace(&s, "").to_string();
+    }
+    let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"(?:\s+|-)((?:19|20)\d{2})\s*$").unwrap());
+    let re_tgrp = RE_TRAIL_GROUP.get_or_init(|| Regex::new(r"\s+-[A-Za-z0-9_]+$").unwrap());
     if let Some(c) = re_tyr.captures(&s) {
         let yr_num = c[1].parse::<i32>().unwrap_or(0);
         let prefix_len = c.get(0).map(|m| s[..m.start()].trim().chars().count()).unwrap_or(0);
@@ -384,12 +708,40 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
     }
     s = re_tgrp.replace(&s, "").to_string();
 
-    let final_q = s
+    let mut final_q = s
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .trim_matches(|c| matches!(c, ' ' | '-' | '_' | '.' | '/'))
         .to_string();
+    let mut eff_year = year;
+
+    let bracket_pairs = orig.matches('[').count() + orig.matches('【').count();
+    let looks_broken = final_q.is_empty()
+        || final_q.starts_with('[')
+        || final_q.starts_with('【')
+        || final_q.chars().count() < 2;
+    if allow_anitomy && (bracket_pairs >= 2 || looks_broken) {
+        let ani = parse_with_anitomy(orig);
+        if eff_year.is_none() {
+            eff_year = ani.year.clone();
+        }
+        if let Some(ref atitle) = ani.title {
+            let (cleaned_ani, _, _) = clean_query_name_inner(atitle, false);
+            let at = cleaned_ani.trim();
+            let same_as_group = ani
+                .release_group
+                .as_deref()
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case(at));
+            let ani_ok = at.chars().count() >= 2
+                && !at.starts_with('[')
+                && !at.starts_with('【')
+                && !same_as_group;
+            if ani_ok && (looks_broken || (bracket_pairs >= 2 && final_q == orig)) {
+                final_q = at.to_string();
+            }
+        }
+    }
 
     (
         if final_q.is_empty() {
@@ -397,7 +749,7 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, MediaType
         } else {
             final_q
         },
-        year,
+        eff_year,
         guessed,
     )
 }
@@ -416,6 +768,7 @@ fn push_unique_cand(out: &mut Vec<String>, s: &str) {
 /// trailing alt-title parentheses, movie numbering (`Movie 43 - Subtitle`), and comma-delimited clauses.
 pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec<String> {
     static RE_MULTI_SPACE: OnceLock<Regex> = OnceLock::new();
+    static RE_DATE_SLASH: OnceLock<Regex> = OnceLock::new();
     static RE_MOVIE_NUM: OnceLock<Regex> = OnceLock::new();
     static RE_PAREN_GROUP: OnceLock<Regex> = OnceLock::new();
     static RE_TECH_SEG: OnceLock<Regex> = OnceLock::new();
@@ -428,9 +781,13 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
     // test clean individual segments first so concatenated multilingual titles don't produce 0 TMDB hits.
     let raw_pre = unwrap_or_strip_leading_groups(raw_name.trim());
     let re_ms = RE_MULTI_SPACE.get_or_init(|| Regex::new(r"\s{3,}").unwrap());
+    let re_dslash = RE_DATE_SLASH.get_or_init(|| Regex::new(r"\d{4}/\d{1,2}").unwrap());
     let mut split_aliases: Vec<String> = Vec::new();
     for source in [p_trimmed, raw_pre.as_str()] {
-        if source.contains(" / ") || source.contains(" | ") || re_ms.is_match(source) {
+        let has_slash_alias = source.contains('/')
+            && source.split('/').filter(|s| s.trim().chars().count() >= 2).count() >= 2
+            && !re_dslash.is_match(source);
+        if has_slash_alias || source.contains(" | ") || re_ms.is_match(source) {
             let normalized = re_ms.replace_all(source, " | ");
             for seg in normalized.split(['/', '|']) {
                 let (cq, _, _) = clean_query_name(seg);
@@ -449,6 +806,17 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
         push_unique_cand(&mut cands, p_trimmed);
     } else {
         push_unique_cand(&mut cands, p_trimmed);
+    }
+
+    // 1b. Supplement with anitomy-ng title when multi-bracket anime tags are present
+    if raw_name.matches('[').count() + raw_name.matches('【').count() >= 2 {
+        let ani = parse_with_anitomy(raw_name);
+        if let Some(ref atitle) = ani.title {
+            let (cq, _, _) = clean_query_name_inner(atitle, false);
+            if !cq.starts_with('[') && !cq.starts_with('【') {
+                push_unique_cand(&mut cands, &cq);
+            }
+        }
     }
 
     // 2. Strip trailing parenthesized alt titles e.g. "Kore wa Zombie Desuka (Is this a Zombie)"
@@ -495,15 +863,42 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
     }
 
     // 3b. Split mixed leading-CJK + trailing-Latin bilingual string (e.g. "繁花 Blossoms Shanghai", "盗梦空间 Inception")
+    // and equal-length Simplified + Traditional CJK pairs (e.g. "12怪盗 12怪盜", "化骨龙与千年虫 化骨龍與千年蟲"),
+    // plus cast/edition suffixes (e.g. "神雕侠侣 古天乐李若彤版") and trailing single-digit Chinese anime season ("沧元图3").
     static RE_CJK_LATIN: OnceLock<Regex> = OnceLock::new();
+    static RE_CJK_TRAIL_DIGIT: OnceLock<Regex> = OnceLock::new();
     let re_cl = RE_CJK_LATIN.get_or_init(|| {
         Regex::new(r"^([\p{Han}][\p{Han}\p{Hiragana}\p{Katakana}0-9：·\-]{1,30})\s+([A-Za-z][A-Za-z0-9\s:'\-]{2,50})$").unwrap()
+    });
+    let re_td = RE_CJK_TRAIL_DIGIT.get_or_init(|| {
+        Regex::new(r"^([\p{Han}]{2,20})([2-9])$").unwrap()
     });
     let cur_list = cands.clone();
     for b in &cur_list {
         if let Some(caps) = re_cl.captures(b) {
             push_unique_cand(&mut cands, &caps[1]);
             push_unique_cand(&mut cands, &caps[2]);
+        }
+        let ws_parts: Vec<&str> = b.split_whitespace().collect();
+        if ws_parts.len() == 2 {
+            let l_cnt = ws_parts[0].chars().count();
+            let r_cnt = ws_parts[1].chars().count();
+            let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{f900}'..='\u{faff}').contains(&c));
+            if l_cnt >= 3 && l_cnt.abs_diff(r_cnt) <= 1 && has_cjk(ws_parts[0]) && has_cjk(ws_parts[1]) {
+                push_unique_cand(&mut cands, ws_parts[0]);
+                push_unique_cand(&mut cands, ws_parts[1]);
+            }
+            if ws_parts[1].ends_with('版') && ws_parts[1].chars().count() >= 4 && has_cjk(ws_parts[0]) {
+                push_unique_cand(&mut cands, ws_parts[0]);
+            }
+        }
+        if let Some(caps) = re_td.captures(b) {
+            push_unique_cand(&mut cands, &caps[1]);
+        }
+        if let Some((stem, tail)) = b.rsplit_once(' ') {
+            if tail.len() <= 2 && tail.chars().all(|c| c.is_ascii_digit()) && stem.trim().chars().count() >= 4 {
+                push_unique_cand(&mut cands, stem.trim());
+            }
         }
     }
 
@@ -527,6 +922,30 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
         }
     }
 
+    // 5. Extract main-series prefix when an arc/subtitle is attached (e.g. "死神：千年血战篇" -> "死神")
+    // so sub-arcs folded under a parent TMDB show still resolve cleanly if full title misses.
+    let cur_for_parents = cands.clone();
+    for b in &cur_for_parents {
+        for sep in ["：", ": ", " - "] {
+            if let Some((lhs, rhs)) = b.split_once(sep) {
+                let lt = lhs.trim();
+                let rt = rhs.trim();
+                if lt.chars().count() >= 2 && rt.chars().count() >= 2 {
+                    push_unique_cand(&mut cands, lt);
+                }
+            }
+        }
+        if let Some((lhs, rhs)) = b.rsplit_once(' ') {
+            let lt = lhs.trim();
+            let rt = rhs.trim();
+            if lt.chars().count() >= 2
+                && (rt.ends_with('篇') || rt.ends_with('章') || rt.ends_with("Arc"))
+            {
+                push_unique_cand(&mut cands, lt);
+            }
+        }
+    }
+
     cands
 }
 
@@ -539,7 +958,9 @@ pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, MediaType
 
     let (mut stem, _) = split_media_ext(fname);
     let tv_marked = has_tv_batch_hint(&stem);
-    let has_ep_num = extract_episode_range(fname).0.is_some();
+    let air_date = super::episode::extract_air_date(fname);
+    let has_ep_num = super::episode::extract_episode_range(fname).0.is_some() || air_date.is_some();
+    static RE_STRIP_DATE: OnceLock<Regex> = OnceLock::new();
     let re_dash = RE_STRIP_DASH_EP.get_or_init(|| {
         Regex::new(r"(?i)\s-\s\d{1,4}(?:\.\d)?(?:-?E?\d{1,4})?(?:v\d+)?(?:\s*[\[\(].*)?$").unwrap()
     });
@@ -566,6 +987,13 @@ pub fn clean_file_group_query(fname: &str) -> (String, Option<String>, MediaType
     stem = re_ep.replace(&stem, "").to_string();
     stem = re_br.replace_all(&stem, " ").to_string();
     stem = re_part.replace_all(&stem, " ").to_string();
+    if let Some(ref d) = air_date {
+        let re_dt = RE_STRIP_DATE.get_or_init(|| {
+            Regex::new(r"(?i)(?:^|[\s._-])(?:19|20)\d{2}[-._]?(?:0[1-9]|1[0-2])[-._]?(?:0[1-9]|[12]\d|3[01])(?:[\s._-].*)?$").unwrap()
+        });
+        let _ = d;
+        stem = re_dt.replace(&stem, "").to_string();
+    }
     let (q, yr, mut guessed) = clean_query_name(&stem);
     if guessed == MediaTypePref::Auto {
         if tv_marked || has_ep_num {
@@ -593,6 +1021,9 @@ pub fn dir_looks_like_single_movie(dir: &Path, folder_name: &str) -> bool {
     if has_tv_batch_hint(folder_name) || dir_looks_like_tv(dir) {
         return false;
     }
+    if is_disc_root(dir) {
+        return true;
+    }
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
         Err(_) => return false,
@@ -605,7 +1036,10 @@ pub fn dir_looks_like_single_movie(dir: &Path, folder_name: &str) -> bool {
             continue;
         }
         if p.is_file() && is_video_filename(name) {
-            if extract_episode_range(name).0.is_some() || has_tv_batch_hint(name) {
+            if super::episode::extract_episode_range(name).0.is_some()
+                || super::episode::extract_air_date(name).is_some()
+                || has_tv_batch_hint(name)
+            {
                 return false;
             }
             vid_count += 1;
@@ -625,6 +1059,9 @@ pub fn is_media_filename(fname: &str) -> bool {
 
 /// Peek into a folder (up to 1 child level) to detect explicit TV structure (`Season XX` / `SP` or episode tags).
 pub fn dir_looks_like_tv(dir: &Path) -> bool {
+    if is_disc_root(dir) {
+        return false;
+    }
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
         Err(_) => return false,
@@ -641,10 +1078,18 @@ pub fn dir_looks_like_tv(dir: &Path) -> bool {
             if detect_season_in_text(name).is_some() {
                 return true;
             }
-            subdirs.push(p);
+            if !is_disc_root(&p)
+                && !name.eq_ignore_ascii_case("BDMV")
+                && !name.eq_ignore_ascii_case("VIDEO_TS")
+                && !name.eq_ignore_ascii_case("CERTIFICATE")
+            {
+                subdirs.push(p);
+            }
         } else if p.is_file() && is_media_filename(name) {
             checked_files += 1;
-            if extract_episode_range(name).0.is_some() {
+            if super::episode::extract_episode_range(name).0.is_some()
+                || super::episode::extract_air_date(name).is_some()
+            {
                 return true;
             }
             if checked_files >= 16 {
@@ -657,7 +1102,11 @@ pub fn dir_looks_like_tv(dir: &Path) -> bool {
             for e2 in rd2.flatten().take(16) {
                 let p2 = e2.path();
                 let n2 = p2.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if p2.is_file() && is_media_filename(n2) && extract_episode_range(n2).0.is_some() {
+                if p2.is_file()
+                    && is_media_filename(n2)
+                    && (super::episode::extract_episode_range(n2).0.is_some()
+                        || super::episode::extract_air_date(n2).is_some())
+                {
                     return true;
                 }
             }

@@ -1,16 +1,19 @@
-use crate::config::{MediaType, MediaTypePref, ScanMode, TmdbIdTagMode};
+use crate::config::{CategoryRule, CustomRules, MediaType, MediaTypePref, ScanMode, TmdbIdTagMode};
 use crate::parser_rules::{
-    attach_episode_titles, attach_season_names, build_plan_items_with_opts,
+    apply_custom_text_rules, attach_episode_titles, attach_season_names, build_plan_items_with_opts,
     build_search_query_candidates, build_sequel_base_names, build_sequel_search_queries,
-    clean_file_group_query, clean_query_name, dir_looks_like_single_movie, dir_looks_like_tv,
+    clean_file_group_query, clean_query_name, detect_target_arc_season,
+    dir_looks_like_single_movie, dir_looks_like_tv, extract_explicit_ids_from_target,
     extract_sxe_numbers, find_item_collisions, has_explicit_tv_marker, has_tv_batch_hint,
     infer_merged_folder_seasons, is_child_season_or_special_folder, is_extra_rel_with_custom,
-    is_media_filename, path_key, reconcile_tv_episodes, score_sequel_candidate,
+    is_media_filename, is_video_filename, path_key, reconcile_tv_episodes_with_ctx,
+    reconcile_with_episode_group, resolve_air_date_episodes, score_sequel_candidate,
     sequel_title_precheck, sync_episode_metadata_names, validate_all_plans, BuildPlanOptions,
-    FolderPlan, ItemKind, PlanStatus, RenameItem,
+    FolderPlan, ItemKind, PlanStatus, ReconcileContext, RenameItem,
 };
 use crate::tmdb_client::{
-    score_and_rank_matches, MatchConfidence, TMDBClient, TMDBMatch,
+    score_and_rank_matches, score_and_rank_matches_with_aliases, MatchConfidence, TMDBClient,
+    TMDBMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -18,16 +21,64 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PlanExecConfig<'a> {
     pub archive_extras: bool,
     pub extras_root_dir: Option<&'a Path>,
+    pub output_root_dir: Option<&'a Path>,
+    pub enable_category_routing: bool,
+    pub category_rules: &'a [CategoryRule],
     pub append_ep_title: bool,
     pub append_season_name: bool,
     pub custom_extra_dirs: &'a [String],
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
     pub ignore_metadata_files: bool,
+    pub custom_rules: Option<&'a CustomRules>,
+}
+
+pub fn resolve_category_subdir<'a>(m: &TMDBMatch, rules: &'a [CategoryRule]) -> Option<&'a str> {
+    for r in rules {
+        if r.subdir.trim().is_empty() {
+            continue;
+        }
+        if !r.media_type.trim().is_empty()
+            && !r.media_type.eq_ignore_ascii_case(m.media_type.as_str())
+        {
+            continue;
+        }
+        if !r.exclude_genres.is_empty()
+            && r.exclude_genres.iter().any(|g| m.genre_ids.contains(g))
+        {
+            continue;
+        }
+        if !r.any_genres.is_empty() && !r.any_genres.iter().any(|g| m.genre_ids.contains(g)) {
+            continue;
+        }
+        if !r.any_countries.is_empty() {
+            let country_hit = r.any_countries.iter().any(|rc| {
+                let ru = rc.trim().to_ascii_uppercase();
+                m.origin_country.iter().any(|oc| oc.eq_ignore_ascii_case(&ru))
+                    || match ru.as_str() {
+                        "CN" | "TW" | "HK" => {
+                            matches!(m.original_language.as_str(), "zh" | "cn" | "yue")
+                        }
+                        "JP" => m.original_language == "ja",
+                        "KR" => m.original_language == "ko",
+                        "US" | "GB" | "CA" | "AU" => m.original_language == "en",
+                        "FR" => m.original_language == "fr",
+                        "DE" => m.original_language == "de",
+                        "ES" => m.original_language == "es",
+                        _ => false,
+                    }
+            });
+            if !country_hit {
+                continue;
+            }
+        }
+        return Some(r.subdir.trim());
+    }
+    None
 }
 
 impl<'a> PlanExecConfig<'a> {
@@ -42,15 +93,42 @@ impl<'a> PlanExecConfig<'a> {
             ignore_metadata_files: self.ignore_metadata_files,
         }
     }
+
+    pub fn resolve_target_parent(&self, default_parent: &Path, m: Option<&TMDBMatch>) -> PathBuf {
+        let Some(out_root) = self.output_root_dir else {
+            return default_parent.to_path_buf();
+        };
+        if out_root.as_os_str().is_empty() {
+            return default_parent.to_path_buf();
+        }
+        if self.enable_category_routing {
+            if let Some(mat) = m {
+                if let Some(sub) = resolve_category_subdir(mat, self.category_rules) {
+                    let mut p = out_root.to_path_buf();
+                    for seg in sub.split(['/', '\\']) {
+                        let t = seg.trim();
+                        if !t.is_empty() {
+                            p = p.join(t);
+                        }
+                    }
+                    return p;
+                }
+            }
+        }
+        out_root.to_path_buf()
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FinalizeTvOpts {
     pub tmdb_id: i64,
     pub season_override: Option<i32>,
     pub has_folder_overrides: bool,
     pub append_ep_title: bool,
     pub append_season_name: bool,
+    pub query: String,
+    pub folder_name: String,
+    pub year_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +233,122 @@ fn apply_tv_title_and_season_labels(
     }
 }
 
+fn collect_plan_seasons_and_ep_count(items: &[RenameItem]) -> (BTreeSet<i32>, usize) {
+    let mut seasons = BTreeSet::new();
+    let mut ep_keys = HashSet::new();
+    for it in items {
+        if it.kind != ItemKind::Main {
+            continue;
+        }
+        let Some(fname) = it.dst.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some((s_num, ep_num)) = extract_sxe_numbers(fname) {
+            if s_num >= 1 {
+                seasons.insert(s_num);
+                if is_video_filename(fname) {
+                    ep_keys.insert((s_num, ep_num));
+                }
+            }
+        }
+    }
+    if ep_keys.is_empty() {
+        for it in items {
+            if it.kind == ItemKind::Main {
+                if let Some(fname) = it.dst.file_name().and_then(|s| s.to_str()) {
+                    if let Some((s_num, ep_num)) = extract_sxe_numbers(fname) {
+                        if s_num >= 1 {
+                            ep_keys.insert((s_num, ep_num));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (seasons, ep_keys.len())
+}
+
+fn resolve_plan_air_dates(
+    client: &TMDBClient,
+    tmdb_id: i64,
+    show_title: &str,
+    items: &mut Vec<RenameItem>,
+    tv_meta: Option<&crate::tmdb_client::TvMeta>,
+) {
+    let mut seasons: Vec<i32> = tv_meta
+        .map(|m| m.seasons.keys().copied().filter(|&s| s >= 0).collect())
+        .unwrap_or_default();
+    seasons.sort_unstable();
+    seasons.reverse();
+    if seasons.is_empty() {
+        seasons.push(1);
+    }
+    let old_items = std::mem::take(items);
+    let resolved = resolve_air_date_episodes(old_items, show_title, &seasons, |s| {
+        client.get_season_episode_details(tmdb_id, s)
+    });
+    *items = resolved;
+}
+
+fn try_reconcile_with_episode_groups(
+    client: &TMDBClient,
+    tmdb_id: i64,
+    items: &[RenameItem],
+    tv_meta: Option<&crate::tmdb_client::TvMeta>,
+) -> Option<Vec<RenameItem>> {
+    let meta = tv_meta?;
+    let mut out_of_range = 0usize;
+    let mut total_s = 0usize;
+    for it in items {
+        if it.kind != ItemKind::Main {
+            continue;
+        }
+        let bn = it.dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some((s, ep)) = extract_sxe_numbers(bn) {
+            if s >= 1 {
+                total_s += 1;
+                let max_ep = meta
+                    .season_details
+                    .get(&s)
+                    .map(|d| d.episode_count as i32)
+                    .unwrap_or(0);
+                if !meta.seasons.contains_key(&s) || (max_ep > 0 && ep > max_ep) {
+                    out_of_range += 1;
+                }
+            }
+        }
+    }
+    if total_s == 0 || out_of_range == 0 {
+        return None;
+    }
+
+    let mut groups = client.get_tv_episode_groups(tmdb_id).ok()?;
+    if groups.is_empty() {
+        return None;
+    }
+    // Prefer DVD (3), Absolute (2), TV (7), Digital (4), Story Arc (5)
+    let prio = |t: i32| -> i32 {
+        match t {
+            3 => 0,
+            2 => 1,
+            7 => 2,
+            4 => 3,
+            5 => 4,
+            _ => 5,
+        }
+    };
+    groups.sort_by_key(|g| prio(g.group_type));
+
+    for g in groups.into_iter().take(4) {
+        if let Ok(entries) = client.get_episode_group_entries(&g.id) {
+            if let Some(rewritten) = reconcile_with_episode_group(items, &entries) {
+                return Some(rewritten);
+            }
+        }
+    }
+    None
+}
+
 pub fn finalize_tv_plan_items(
     client: &TMDBClient,
     items: &mut Vec<RenameItem>,
@@ -165,21 +359,60 @@ pub fn finalize_tv_plan_items(
         return None;
     }
     let mut warns: Vec<String> = Vec::new();
+    let tv_meta = client.get_tv_meta(opts.tmdb_id).ok();
+    let show_base = tv_meta
+        .as_ref()
+        .map(|m| {
+            let t = if !m.title.is_empty() {
+                &m.title
+            } else {
+                &m.original_title
+            };
+            if m.year.is_empty() {
+                t.to_string()
+            } else {
+                format!("{} ({})", t, m.year)
+            }
+        })
+        .unwrap_or_else(|| opts.query.clone());
+    resolve_plan_air_dates(client, opts.tmdb_id, &show_base, items, tv_meta.as_ref());
+
+    let (local_seasons, local_eps_cnt) = collect_plan_seasons_and_ep_count(items);
+    let r_ctx = ReconcileContext {
+        query: &opts.query,
+        folder_name: &opts.folder_name,
+        year_hint: opts.year_hint.as_deref(),
+        tv_meta: tv_meta.as_ref(),
+    };
+    let arc_hit = tv_meta
+        .as_ref()
+        .and_then(|m| detect_target_arc_season(&r_ctx, &m.seasons, &local_seasons, local_eps_cnt))
+        .is_some();
+
     if opts.season_override.is_none()
         && !opts.has_folder_overrides
-        && (opts.append_ep_title || should_reconcile_tv(items))
+        && (opts.append_ep_title || arc_hit || should_reconcile_tv(items))
     {
         let old_items = std::mem::take(items);
-        let (new_items, new_cols, w) = reconcile_tv_episodes(
+        let (new_items, new_cols, w) = reconcile_tv_episodes_with_ctx(
             old_items,
             |tid| client.get_seasons_names(tid),
             |tid, s| client.get_season_episodes(tid, s),
             opts.tmdb_id,
+            &r_ctx,
         );
         *items = new_items;
         *collisions = new_cols;
         if let Some(msg) = w {
             warns.push(msg);
+        }
+    }
+    if opts.season_override.is_none() && !opts.has_folder_overrides && !arc_hit {
+        if let Some(grouped) =
+            try_reconcile_with_episode_groups(client, opts.tmdb_id, items, tv_meta.as_ref())
+        {
+            *collisions = find_item_collisions(&grouped);
+            *items = grouped;
         }
     }
     apply_tv_title_and_season_labels(
@@ -208,21 +441,48 @@ pub fn split_and_finalize_tv_plan(
         return vec![mp];
     }
 
+    let tv_meta = client.get_tv_meta(mp.tmdb_id).ok();
+    resolve_plan_air_dates(client, mp.tmdb_id, &mp.display_title, &mut mp.items, tv_meta.as_ref());
+    let (local_seasons, local_eps_cnt) = collect_plan_seasons_and_ep_count(&mp.items);
+    let r_ctx = ReconcileContext {
+        query: &mp.query,
+        folder_name: &mp.folder_name,
+        year_hint: mp.year_hint.as_deref(),
+        tv_meta: tv_meta.as_ref(),
+    };
+    let arc_season = tv_meta
+        .as_ref()
+        .and_then(|m| detect_target_arc_season(&r_ctx, &m.seasons, &local_seasons, local_eps_cnt));
+
+    if arc_season.is_some() && mp.status.is_doubtful() {
+        mp.status = PlanStatus::Ready;
+    }
+
     if mp.season_override.is_none()
         && mp.folder_season_overrides.is_empty()
-        && (cfg.append_ep_title || should_reconcile_tv(&mp.items))
+        && (cfg.append_ep_title || arc_season.is_some() || should_reconcile_tv(&mp.items))
     {
         let old_items = std::mem::take(&mut mp.items);
-        let (new_items, new_cols, w) = reconcile_tv_episodes(
+        let (new_items, new_cols, w) = reconcile_tv_episodes_with_ctx(
             old_items,
             |tid| client.get_seasons_names(tid),
             |tid, s| client.get_season_episodes(tid, s),
             mp.tmdb_id,
+            &r_ctx,
         );
         mp.items = new_items;
         mp.collisions = new_cols;
         if let Some(msg) = w {
             warnings.push(format!("{}: {}", mp.display_title, msg));
+        }
+    }
+    if mp.season_override.is_none() && mp.folder_season_overrides.is_empty() && arc_season.is_none()
+    {
+        if let Some(grouped) =
+            try_reconcile_with_episode_groups(client, mp.tmdb_id, &mp.items, tv_meta.as_ref())
+        {
+            mp.collisions = find_item_collisions(&grouped);
+            mp.items = grouped;
         }
     }
 
@@ -427,6 +687,9 @@ pub fn split_and_finalize_tv_plan(
                                 has_folder_overrides: false,
                                 append_ep_title: cfg.append_ep_title,
                                 append_season_name: cfg.append_season_name,
+                                query: seq_plan.query.clone(),
+                                folder_name: seq_plan.folder_name.clone(),
+                                year_hint: seq_plan.year_hint.clone(),
                             };
                             if let Some(w) =
                                 finalize_tv_plan_items(client, &mut si, &mut scols, &fin_opts)
@@ -546,6 +809,15 @@ pub fn collect_scan_targets(
     mode: ScanMode,
     custom_extra_dirs: &[String],
 ) -> (Vec<ScanTarget>, bool) {
+    collect_scan_targets_with_rules(media_dir, mode, custom_extra_dirs, &CustomRules::default())
+}
+
+pub fn collect_scan_targets_with_rules(
+    media_dir: &Path,
+    mode: ScanMode,
+    custom_extra_dirs: &[String],
+    custom_rules: &CustomRules,
+) -> (Vec<ScanTarget>, bool) {
     let mut targets: Vec<ScanTarget> = Vec::new();
     let mut auto_single_loose_candidate = false;
 
@@ -556,7 +828,8 @@ pub fn collect_scan_targets(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            let (query, year_hint, raw_type) = clean_query_name(&fname);
+            let pre = apply_custom_text_rules(&fname, custom_rules);
+            let (query, year_hint, raw_type) = clean_query_name(&pre);
             let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
             let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
             let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -566,7 +839,7 @@ pub fn collect_scan_targets(
                 Vec::new(),
                 parent_dir,
                 fname.clone(),
-                &fname,
+                &pre,
                 query,
                 year_hint,
                 guessed_type,
@@ -593,7 +866,8 @@ pub fn collect_scan_targets(
                 if fname.starts_with('.') {
                     continue;
                 }
-                let (query, year_hint, raw_type) = clean_query_name(&fname);
+                let pre = apply_custom_text_rules(&fname, custom_rules);
+                let (query, year_hint, raw_type) = clean_query_name(&pre);
                 let guessed_type = resolve_dir_guessed_type(&d, raw_type);
                 let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                 targets.push(make_scan_target(
@@ -602,7 +876,7 @@ pub fn collect_scan_targets(
                     Vec::new(),
                     media_dir.to_path_buf(),
                     fname.clone(),
-                    &fname,
+                    &pre,
                     query,
                     year_hint,
                     guessed_type,
@@ -656,7 +930,8 @@ pub fn collect_scan_targets(
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                let (query, year_hint, raw_type) = clean_query_name(&fname);
+                let pre = apply_custom_text_rules(&fname, custom_rules);
+                let (query, year_hint, raw_type) = clean_query_name(&pre);
                 let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
                 let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                 let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -666,7 +941,7 @@ pub fn collect_scan_targets(
                     Vec::new(),
                     parent_dir,
                     fname.clone(),
-                    &fname,
+                    &pre,
                     query,
                     year_hint,
                     guessed_type,
@@ -679,7 +954,8 @@ pub fn collect_scan_targets(
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let (query, year_hint, raw_type) = clean_query_name(&fname);
+                    let pre = apply_custom_text_rules(&fname, custom_rules);
+                    let (query, year_hint, raw_type) = clean_query_name(&pre);
                     let guessed_type = resolve_dir_guessed_type(d, raw_type);
                     let strict_tv = guessed_type == MediaTypePref::Tv && has_explicit_tv_marker(&fname);
                     targets.push(make_scan_target(
@@ -688,7 +964,7 @@ pub fn collect_scan_targets(
                         Vec::new(),
                         media_dir.to_path_buf(),
                         fname.clone(),
-                        &fname,
+                        &pre,
                         query,
                         year_hint,
                         guessed_type,
@@ -702,7 +978,8 @@ pub fn collect_scan_targets(
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let (query, year_hint, raw_type) = clean_query_name(&fname);
+                    let pre = apply_custom_text_rules(&fname, custom_rules);
+                    let (query, year_hint, raw_type) = clean_query_name(&pre);
                     let guessed_type = if raw_type == MediaTypePref::Auto {
                         MediaTypePref::Tv
                     } else {
@@ -714,7 +991,7 @@ pub fn collect_scan_targets(
                         Vec::new(),
                         media_dir.to_path_buf(),
                         fname.clone(),
-                        &fname,
+                        &pre,
                         query,
                         year_hint,
                         guessed_type,
@@ -733,7 +1010,8 @@ pub fn collect_scan_targets(
                     let mut loose_groups: BTreeMap<String, LooseGroup> = BTreeMap::new();
                     for fp in loose_media {
                         let fn_s = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        let (q, yr, g) = clean_file_group_query(fn_s);
+                        let pre_fn = apply_custom_text_rules(fn_s, custom_rules);
+                        let (q, yr, g) = clean_file_group_query(&pre_fn);
                         let is_strict = g == MediaTypePref::Tv && has_explicit_tv_marker(fn_s);
                         let gk = format!("{}|{}", q.to_lowercase(), yr.as_deref().unwrap_or(""));
                         let entry = loose_groups.entry(gk).or_insert_with(|| LooseGroup {
@@ -741,7 +1019,7 @@ pub fn collect_scan_targets(
                             year: yr,
                             guessed_type: g,
                             strict_tv: is_strict,
-                            rep_fn: fn_s.to_string(),
+                            rep_fn: pre_fn,
                             files: Vec::new(),
                         });
                         if entry.guessed_type == MediaTypePref::Auto && g != MediaTypePref::Auto {
@@ -809,10 +1087,35 @@ where
     let build_opts_tv = cfg.build_opts(false);
 
     for tid in tv_order {
-        let grp = tv_groups.remove(&tid).unwrap_or_default();
+        let mut grp = tv_groups.remove(&tid).unwrap_or_default();
         if grp.len() == 1 {
             merged_plans.push(grp.into_iter().next().unwrap());
             continue;
+        }
+        if let Ok(s_names) = seasons_fetcher(tid) {
+            let mut keep_for_merge = Vec::new();
+            for p in grp {
+                let (ls, lc) = collect_plan_seasons_and_ep_count(&p.items);
+                let r_ctx = ReconcileContext {
+                    query: &p.query,
+                    folder_name: &p.folder_name,
+                    year_hint: p.year_hint.as_deref(),
+                    tv_meta: None,
+                };
+                if detect_target_arc_season(&r_ctx, &s_names, &ls, lc).is_some() {
+                    merged_plans.push(p);
+                } else {
+                    keep_for_merge.push(p);
+                }
+            }
+            grp = keep_for_merge;
+            if grp.is_empty() {
+                continue;
+            }
+            if grp.len() == 1 {
+                merged_plans.push(grp.into_iter().next().unwrap());
+                continue;
+            }
         }
         let first = &grp[0];
         let mut grp_src_dirs: Vec<PathBuf> = Vec::new();
@@ -899,11 +1202,13 @@ where
         let all_subfolders_covered =
             only.src_files.is_empty() && only.src_dirs.len() == total_targets;
         if all_subfolders_covered || auto_single_loose_candidate {
-            let lifted_parent = media_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
-            only.target_parent_dir = lifted_parent;
+            if cfg.output_root_dir.is_none_or(|p| p.as_os_str().is_empty()) {
+                let lifted_parent = media_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                only.target_parent_dir = lifted_parent;
+            }
             only.folder_name = media_dir
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -953,6 +1258,70 @@ where
     merged_plans
 }
 
+pub fn lookup_forced_tmdb(
+    rules: &CustomRules,
+    folder_name: &str,
+    query: &str,
+    cands: &[String],
+) -> Option<(MediaType, i64)> {
+    if rules.force_tmdb_map.is_empty() {
+        return None;
+    }
+    let folder_l = folder_name.trim().to_ascii_lowercase();
+    let query_l = query.trim().to_ascii_lowercase();
+    for (pat, target) in &rules.force_tmdb_map {
+        let pk = pat.trim().to_ascii_lowercase();
+        if pk.is_empty() {
+            continue;
+        }
+        if pk == folder_l || pk == query_l || cands.iter().any(|c| c.trim().eq_ignore_ascii_case(&pk))
+        {
+            if let Some(hit) = target.resolve() {
+                return Some(hit);
+            }
+        }
+    }
+    let mut keys: Vec<(&String, &crate::config::ForceTmdbTarget)> =
+        rules.force_tmdb_map.iter().collect();
+    keys.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    for (pat, target) in keys {
+        let pk = pat.trim().to_ascii_lowercase();
+        if pk.chars().count() < 2 {
+            continue;
+        }
+        if folder_l.contains(&pk) || query_l.contains(&pk) {
+            if let Some(hit) = target.resolve() {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn rank_with_alias_fallback(
+    client: &TMDBClient,
+    matches: &mut [TMDBMatch],
+    cands: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+) -> MatchConfidence {
+    let conf = score_and_rank_matches(matches, cands, year_hint, preferred_type);
+    if conf == MatchConfidence::High || matches.is_empty() {
+        return conf;
+    }
+    let mut aliases: HashMap<(MediaType, i64), Vec<String>> = HashMap::new();
+    for m in matches.iter().take(3) {
+        let fetched = client.fetch_candidate_aliases(m.tmdb_id, m.media_type);
+        if !fetched.is_empty() {
+            aliases.insert((m.media_type, m.tmdb_id), fetched);
+        }
+    }
+    if aliases.is_empty() {
+        return conf;
+    }
+    score_and_rank_matches_with_aliases(matches, cands, year_hint, preferred_type, &aliases)
+}
+
 fn process_scan_target(
     client: &TMDBClient,
     tgt: ScanTarget,
@@ -980,11 +1349,77 @@ fn process_scan_target(
         let strict_tv = mtype_pref == MediaTypePref::Tv
             || (mtype_pref == MediaTypePref::Auto && tgt.strict_tv);
 
+        // Pass 0a: Custom local force_tmdb_map rules override fuzzy search
+        if let Some((fmt, tid)) = cfg
+            .custom_rules
+            .and_then(|r| lookup_forced_tmdb(r, &tgt.folder_name, &tgt.query, cands))
+        {
+            let hit = match fmt {
+                MediaType::Movie => client.get_movie_by_id(tid)?,
+                MediaType::Tv => client.get_tv_by_id(tid)?,
+            };
+            if let Some(mat) = hit {
+                return Ok((vec![mat], MatchConfidence::High));
+            }
+        }
+
+        // Pass 0b: Strong explicit ID direct lookup ([tmdbid=123], {tmdb-123}, IMDb tt1234567, or .nfo)
+        let explicit = extract_explicit_ids_from_target(&tgt.src_dirs, &tgt.src_files, &tgt.folder_name);
+        if let Some(tid) = explicit.tmdb_id {
+            let try_order: Vec<MediaType> = match preferred_type {
+                Some(pt) => {
+                    if strict_tv || mtype_pref != MediaTypePref::Auto {
+                        vec![pt]
+                    } else {
+                        vec![
+                            pt,
+                            if pt == MediaType::Tv {
+                                MediaType::Movie
+                            } else {
+                                MediaType::Tv
+                            },
+                        ]
+                    }
+                }
+                None => match explicit.tmdb_type_hint {
+                    Some(MediaType::Movie) => vec![MediaType::Movie, MediaType::Tv],
+                    Some(MediaType::Tv) => vec![MediaType::Tv, MediaType::Movie],
+                    None if tgt.guessed_type == MediaTypePref::Movie => {
+                        vec![MediaType::Movie, MediaType::Tv]
+                    }
+                    None => vec![MediaType::Tv, MediaType::Movie],
+                },
+            };
+            for mt in try_order {
+                let hit = match mt {
+                    MediaType::Movie => client.get_movie_by_id(tid)?,
+                    MediaType::Tv => client.get_tv_by_id(tid)?,
+                };
+                if let Some(mat) = hit {
+                    return Ok((vec![mat], MatchConfidence::High));
+                }
+            }
+        }
+        if let Some(ref imdb_id) = explicit.imdb_id {
+            let mut found = client.find_by_imdb_id(imdb_id)?;
+            let pref = preferred_type.or(explicit.tmdb_type_hint);
+            if let Some(pt) = pref {
+                found.sort_by_key(|m| if m.media_type == pt { 0 } else { 1 });
+                if mtype_pref != MediaTypePref::Auto || strict_tv {
+                    found.retain(|m| m.media_type == pt);
+                }
+            }
+            if !found.is_empty() {
+                return Ok((found, MatchConfidence::High));
+            }
+        }
+
         // Pass 1: try all query candidates with preferred type and year_hint
         for cq in cands {
             let mut m = client.search(cq, qtype, tgt.year_hint.as_deref())?;
             if !m.is_empty() {
-                let conf = score_and_rank_matches(
+                let conf = rank_with_alias_fallback(
+                    client,
                     &mut m,
                     cands,
                     tgt.year_hint.as_deref(),
@@ -998,7 +1433,8 @@ fn process_scan_target(
             for cq in cands {
                 let mut m = client.search(cq, qtype, None)?;
                 if !m.is_empty() {
-                    let conf = score_and_rank_matches(
+                    let conf = rank_with_alias_fallback(
+                        client,
                         &mut m,
                         cands,
                         tgt.year_hint.as_deref(),
@@ -1016,7 +1452,8 @@ fn process_scan_target(
                     m = client.search(cq, MediaTypePref::Auto, None)?;
                 }
                 if !m.is_empty() {
-                    let conf = score_and_rank_matches(
+                    let conf = rank_with_alias_fallback(
+                        client,
                         &mut m,
                         cands,
                         tgt.year_hint.as_deref(),
@@ -1051,11 +1488,12 @@ fn process_scan_target(
         Ok((matches, conf)) if !matches.is_empty() => {
             let best = &matches[0];
             let display = best.display_name();
+            let resolved_parent = cfg.resolve_target_parent(&tgt.target_parent_dir, Some(best));
             let mut fp = FolderPlan {
                 src_dir: tgt.src_dir,
                 src_dirs: tgt.src_dirs,
                 src_files: tgt.src_files,
-                target_parent_dir: tgt.target_parent_dir,
+                target_parent_dir: resolved_parent,
                 folder_name: tgt.folder_name,
                 query: tgt.query,
                 year_hint: tgt.year_hint,
@@ -1113,8 +1551,9 @@ pub fn run_scan_pipeline<F>(
 where
     F: FnMut(usize, usize) + Send,
 {
+    let custom_rules = cfg.custom_rules.cloned().unwrap_or_default();
     let (targets, auto_single_loose_candidate) =
-        collect_scan_targets(media_dir, mode, cfg.custom_extra_dirs);
+        collect_scan_targets_with_rules(media_dir, mode, cfg.custom_extra_dirs, &custom_rules);
     let total = targets.len();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1257,12 +1696,16 @@ mod tests {
         let cfg = PlanExecConfig {
             archive_extras: false,
             extras_root_dir: None,
+            output_root_dir: None,
+            enable_category_routing: false,
+            category_rules: &[],
             append_ep_title: false,
             append_season_name: false,
             custom_extra_dirs: &[],
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
             ignore_metadata_files: false,
+            custom_rules: None,
         };
         let out = merge_and_lift_tv_plans(
             vec![fp1, fp2],
@@ -1296,25 +1739,22 @@ mod tests {
                 tmdb_id: 1,
                 media_type: MediaType::Tv,
                 title: "Show 1995".into(),
-                original_title: String::new(),
                 year: "1995".into(),
-                overview: String::new(),
+                ..TMDBMatch::default()
             },
             TMDBMatch {
                 tmdb_id: 2,
                 media_type: MediaType::Tv,
                 title: "Show 2024".into(),
-                original_title: String::new(),
                 year: "2024".into(),
-                overview: String::new(),
+                ..TMDBMatch::default()
             },
             TMDBMatch {
                 tmdb_id: 3,
                 media_type: MediaType::Tv,
                 title: "Show 2023".into(),
-                original_title: String::new(),
                 year: "2023".into(),
-                overview: String::new(),
+                ..TMDBMatch::default()
             },
         ];
         sort_matches_by_year_hint(&mut list, Some("2023"));

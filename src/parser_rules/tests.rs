@@ -811,7 +811,7 @@ fn test_sequel_queries_and_scoring() {
         title: "地球脉动 II".into(),
         original_title: "Planet Earth II".into(),
         year: "2016".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     };
     let pe3 = TMDBMatch {
         tmdb_id: 116156,
@@ -819,7 +819,7 @@ fn test_sequel_queries_and_scoring() {
         title: "地球脉动 III".into(),
         original_title: "Planet Earth III".into(),
         year: "2023".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     };
     let s1_pe2: HashMap<i32, String> = (1..=6).map(|i| (i, format!("Ep{}", i))).collect();
     let s1_pe3: HashMap<i32, String> = (1..=8).map(|i| (i, format!("Ep{}", i))).collect();
@@ -844,7 +844,7 @@ fn test_sequel_queries_and_scoring() {
         title: "蓝色星球2".into(),
         original_title: "Blue Planet II".into(),
         year: "2017".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     };
     let s1_bp2: HashMap<i32, String> = (1..=7).map(|i| (i, format!("Ep{}", i))).collect();
     assert!(score_sequel_candidate(&bp2, &s1_bp2, &bp_bases, 2, &(1..=7).collect::<Vec<_>>(), Some(2001)).is_some());
@@ -1126,7 +1126,7 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
             title: "黑客帝国：矩阵重启".into(),
             original_title: "The Matrix Resurrections".into(),
             year: "2021".into(),
-            overview: String::new(),
+            ..TMDBMatch::default()
         },
         TMDBMatch {
             tmdb_id: 1,
@@ -1134,7 +1134,7 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
             title: "黑客帝国".into(),
             original_title: "The Matrix".into(),
             year: "1999".into(),
-            overview: String::new(),
+            ..TMDBMatch::default()
         },
     ];
     let c1 = score_and_rank_matches(
@@ -1153,7 +1153,7 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
         title: "完全无关的电视剧".into(),
         original_title: "Something Else".into(),
         year: "2023".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     }];
     let c_wrong = score_and_rank_matches(&mut m_wrong, &["进击的巨人".into()], None, Some(MediaType::Tv));
     assert_eq!(c_wrong, MatchConfidence::Low);
@@ -1165,7 +1165,7 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
         title: "沙丘".into(),
         original_title: "Dune".into(),
         year: "1984".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     }];
     let c_yr = score_and_rank_matches(
         &mut m_yr,
@@ -1182,7 +1182,7 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
         title: "葬送的芙莉莲".into(),
         original_title: "葬送のフリーレン".into(),
         year: "2023".into(),
-        overview: String::new(),
+        ..TMDBMatch::default()
     }];
     let c_anime = score_and_rank_matches(
         &mut m_anime,
@@ -1220,6 +1220,260 @@ fn test_batch2_tmdb_match_scoring_and_status_preservation() {
 }
 
 #[test]
+fn test_sub_arc_folder_bleach_tybw_reconciles_to_target_season_and_renumbers() {
+    use crate::tmdb_client::{SeasonMeta, TvMeta};
+
+    // 1. Search candidate fallback includes parent show title ("死神") for "死神：千年血战篇"
+    let (q, yr, _) = clean_query_name("死神：千年血战篇 (2022)");
+    assert_eq!(q, "死神：千年血战篇");
+    assert_eq!(yr.as_deref(), Some("2022"));
+    let cands = build_search_query_candidates("死神：千年血战篇 (2022)", &q);
+    assert!(cands.iter().any(|c| c == "死神"), "{:?}", cands);
+    assert!(cands.iter().any(|c| c == "千年血战篇"), "{:?}", cands);
+
+    // Build local items matching user's exact folder: S01(1..13) + S02(1..13) + S03(1..14)
+    let make_local_items = || {
+        let mut items = Vec::new();
+        for (s, max_e) in [(1, 13), (2, 13), (3, 14)] {
+            for e in 1..=max_e {
+                items.push(RenameItem {
+                    src: PathBuf::from(format!("src/Season {:02}/死神：千年血战篇 S{:02}E{:02}.mkv", s, s, e)),
+                    dst: PathBuf::from(format!("dst/死神 (2004)/Season {:02}/死神 S{:02}E{:02}.mkv", s, s, e)),
+                    kind: ItemKind::Main,
+                });
+            }
+        }
+        items
+    };
+
+    let meta = TvMeta {
+        title: "死神".into(),
+        original_title: "BLEACH".into(),
+        year: "2004".into(),
+        seasons: [(1, "第 1 季".into()), (2, "千年血战篇".into())]
+            .into_iter()
+            .collect(),
+        season_details: [
+            (
+                1,
+                SeasonMeta {
+                    season_number: 1,
+                    name: "第 1 季".into(),
+                    year: "2004".into(),
+                    episode_count: 366,
+                },
+            ),
+            (
+                2,
+                SeasonMeta {
+                    season_number: 2,
+                    name: "千年血战篇".into(),
+                    year: "2022".into(),
+                    episode_count: 40,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let r_ctx = ReconcileContext {
+        query: "死神：千年血战篇",
+        folder_name: "死神：千年血战篇 (2022)",
+        year_hint: Some("2022"),
+        tv_meta: Some(&meta),
+    };
+
+    // Case A: TMDB Season 02 numbered E01..E40
+    let s1_map: HashMap<i32, String> = (1..=366).map(|i| (i, format!("Orig{}", i))).collect();
+    let s2_zero_based: HashMap<i32, String> = (1..=40).map(|i| (i, format!("TYBW{}", i))).collect();
+    let (res_a, cols_a, _) = reconcile_tv_episodes_with_ctx(
+        make_local_items(),
+        |_| Ok(meta.seasons.clone()),
+        |_, s| Ok(if s == 2 { s2_zero_based.clone() } else { s1_map.clone() }),
+        30984,
+        &r_ctx,
+    );
+    assert!(cols_a.is_empty(), "{:?}", cols_a);
+    assert!(res_a.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E01.mkv") || it.dst.ends_with("Season 02/死神 S02E01.mkv")));
+    assert!(res_a.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E14.mkv") || it.dst.ends_with("Season 02/死神 S02E14.mkv")));
+    assert!(res_a.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E27.mkv") || it.dst.ends_with("Season 02/死神 S02E27.mkv")));
+    assert!(res_a.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E40.mkv") || it.dst.ends_with("Season 02/死神 S02E40.mkv")));
+    assert!(!res_a.iter().any(|it| it.dst.to_string_lossy().contains("Season 01")));
+    assert!(!res_a.iter().any(|it| it.dst.to_string_lossy().contains("Season 03")));
+
+    // Case B: TMDB Season 02 continuous numbered E367..E406
+    let s2_abs: HashMap<i32, String> = (367..=406).map(|i| (i, format!("TYBW{}", i))).collect();
+    let (res_b, cols_b, _) = reconcile_tv_episodes_with_ctx(
+        make_local_items(),
+        |_| Ok(meta.seasons.clone()),
+        |_, s| Ok(if s == 2 { s2_abs.clone() } else { s1_map.clone() }),
+        30984,
+        &r_ctx,
+    );
+    assert!(cols_b.is_empty(), "{:?}", cols_b);
+    assert!(res_b.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E367.mkv") || it.dst.ends_with("Season 02/死神 S02E367.mkv")));
+    assert!(res_b.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E380.mkv") || it.dst.ends_with("Season 02/死神 S02E380.mkv")));
+    assert!(res_b.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E393.mkv") || it.dst.ends_with("Season 02/死神 S02E393.mkv")));
+    assert!(res_b.iter().any(|it| it.dst.ends_with("Season 02\\死神 S02E406.mkv") || it.dst.ends_with("Season 02/死神 S02E406.mkv")));
+}
+
+#[test]
+fn test_phase1_explicit_ids_and_nfo_extraction() {
+    let ids1 = extract_explicit_ids("盗梦空间 Inception (2010) [tmdbid=272]");
+    assert_eq!(ids1.tmdb_id, Some(272));
+
+    let ids2 = extract_explicit_ids("Show (2024) {tmdb-99887} tt1234567");
+    assert_eq!(ids2.tmdb_id, Some(99887));
+    assert_eq!(ids2.imdb_id.as_deref(), Some("tt1234567"));
+
+    let nfo_tv = r#"<tvshow><title>Test</title><uniqueid type="tmdb" default="true">30984</uniqueid><uniqueid type="imdb">tt0434665</uniqueid></tvshow>"#;
+    let parsed_tv = parse_nfo_ids(nfo_tv);
+    assert_eq!(parsed_tv.tmdb_id, Some(30984));
+    assert_eq!(parsed_tv.imdb_id.as_deref(), Some("tt0434665"));
+    assert_eq!(parsed_tv.tmdb_type_hint, Some(MediaType::Tv));
+
+    let nfo_mv = r#"<movie><tmdbid>157336</tmdbid><imdbid>tt0816692</imdbid></movie>"#;
+    let parsed_mv = parse_nfo_ids(nfo_mv);
+    assert_eq!(parsed_mv.tmdb_id, Some(157336));
+    assert_eq!(parsed_mv.imdb_id.as_deref(), Some("tt0816692"));
+    assert_eq!(parsed_mv.tmdb_type_hint, Some(MediaType::Movie));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tmdb_renamer_nfo_ids_{}", stamp));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("movie.nfo"), nfo_mv).unwrap();
+    let from_dir = extract_explicit_ids_from_target(std::slice::from_ref(&dir), &[], "Random Folder");
+    assert_eq!(from_dir.tmdb_id, Some(157336));
+    assert_eq!(from_dir.tmdb_type_hint, Some(MediaType::Movie));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase1_category_routing_and_disc_protection_and_hardlink_undo() {
+    use crate::config::{default_category_rules, TransferMode};
+    use crate::planner::{resolve_category_subdir, PlanExecConfig};
+
+    let rules = default_category_rules();
+    let m_anime_jp = TMDBMatch {
+        tmdb_id: 1,
+        media_type: MediaType::Tv,
+        genre_ids: vec![16, 18],
+        origin_country: vec!["JP".into()],
+        ..TMDBMatch::default()
+    };
+    assert_eq!(resolve_category_subdir(&m_anime_jp, &rules), Some("动漫/日漫"));
+
+    let m_donghua = TMDBMatch {
+        tmdb_id: 2,
+        media_type: MediaType::Tv,
+        genre_ids: vec![16],
+        origin_country: vec!["CN".into()],
+        ..TMDBMatch::default()
+    };
+    assert_eq!(resolve_category_subdir(&m_donghua, &rules), Some("动漫/国漫"));
+
+    let m_zh_movie = TMDBMatch {
+        tmdb_id: 3,
+        media_type: MediaType::Movie,
+        genre_ids: vec![28],
+        original_language: "zh".into(),
+        ..TMDBMatch::default()
+    };
+    assert_eq!(resolve_category_subdir(&m_zh_movie, &rules), Some("电影/华语电影"));
+
+    let m_doc = TMDBMatch {
+        tmdb_id: 4,
+        media_type: MediaType::Tv,
+        genre_ids: vec![99],
+        origin_country: vec!["GB".into()],
+        ..TMDBMatch::default()
+    };
+    assert_eq!(resolve_category_subdir(&m_doc, &rules), Some("纪录片"));
+
+    let out_root = PathBuf::from("LibRoot");
+    let cfg = PlanExecConfig {
+        output_root_dir: Some(&out_root),
+        enable_category_routing: true,
+        category_rules: &rules,
+        ..PlanExecConfig::default()
+    };
+    assert_eq!(
+        cfg.resolve_target_parent(Path::new("OrigParent"), Some(&m_anime_jp)),
+        out_root.join("动漫").join("日漫")
+    );
+
+    // Disc root (BDMV) whole-directory protection + Hardlink transfer + safe Undo
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_disc_hl_{}", stamp));
+    let src_disc = root.join("Downloads").join("Inception.2010.BDMV");
+    let stream_dir = src_disc.join("BDMV").join("STREAM");
+    fs::create_dir_all(&stream_dir).unwrap();
+    fs::write(src_disc.join("BDMV").join("index.bdmv"), b"idx").unwrap();
+    fs::write(stream_dir.join("00001.m2ts"), b"stream_bytes").unwrap();
+
+    assert!(is_disc_root(&src_disc));
+    assert!(!dir_looks_like_tv(&src_disc));
+    assert!(dir_looks_like_single_movie(&src_disc, "Inception.2010.BDMV"));
+
+    let lib_dir = root.join("Library");
+    let plan = FolderPlan {
+        src_dir: src_disc.clone(),
+        src_dirs: vec![src_disc.clone()],
+        src_files: Vec::new(),
+        target_parent_dir: lib_dir.clone(),
+        folder_name: "Inception.2010.BDMV".into(),
+        query: "Inception".into(),
+        year_hint: Some("2010".into()),
+        media_type: MediaType::Movie,
+        display_title: "盗梦空间 (2010)".into(),
+        tmdb_id: 27205,
+        season_override: None,
+        folder_season_overrides: BTreeMap::new(),
+        items: Vec::new(),
+        collisions: Vec::new(),
+        status: PlanStatus::Ready,
+        executed: false,
+    };
+    let (items, cols) = build_plan_items_with_opts(&plan, &BuildPlanOptions::default());
+    assert!(cols.is_empty());
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].src, src_disc);
+    assert_eq!(items[0].dst, lib_dir.join("盗梦空间 (2010)"));
+
+    let moves = vec![(items[0].src.clone(), items[0].dst.clone())];
+    let res = execute_chained_transfers(&moves, TransferMode::Hardlink, true, |_, _| {});
+    assert_eq!(res, vec![Ok(true)]);
+    assert!(lib_dir.join("盗梦空间 (2010)/BDMV/index.bdmv").is_file());
+    assert_eq!(
+        fs::read(lib_dir.join("盗梦空间 (2010)/BDMV/STREAM/00001.m2ts")).unwrap(),
+        b"stream_bytes"
+    );
+    assert!(stream_dir.join("00001.m2ts").is_file());
+
+    let hist = root.join("history.jsonl");
+    append_transfer_history(&hist, &moves, TransferMode::Hardlink);
+    let (_, loaded_mode, loaded_moves) = load_last_transfer_batch(&hist).unwrap().unwrap();
+    assert_eq!(loaded_mode, TransferMode::Hardlink);
+    assert_eq!(loaded_moves, moves);
+
+    // Undo in Hardlink mode removes target copy while preserving original seeding disc
+    assert_eq!(
+        undo_transferred_target(&moves[0].0, &moves[0].1),
+        Ok(true)
+    );
+    assert!(!moves[0].1.exists());
+    assert!(stream_dir.join("00001.m2ts").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_batch1_chained_and_cyclic_moves() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1252,4 +1506,459 @@ fn test_batch1_chained_and_cyclic_moves() {
     assert_eq!(fs::read(&y).unwrap(), b"content_x");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_phase2_anitomy_multi_bracket_and_episode_extraction() {
+    let f1 = "[Group][Steins Gate][01v2][1080p][JPSC].mkv";
+    let (q1, _, _) = clean_query_name(f1);
+    assert!(!q1.starts_with('['), "got {}", q1);
+    assert!(q1.to_lowercase().contains("steins gate"), "got {}", q1);
+    assert_eq!(extract_episode_range(f1), (Some("01".into()), None));
+
+    let f2 = "[TaigaSubs]_Toradora!_(2008)_-_01v2_-_Tiger_and_Dragon_[1280x720][1234ABCD].mkv";
+    let ani = parse_with_anitomy(f2);
+    assert_eq!(ani.year.as_deref(), Some("2008"));
+    assert_eq!(ani.episode.as_deref(), Some("01"));
+    let cands = build_search_query_candidates(f2, "Toradora!");
+    assert!(cands.iter().any(|c| c.contains("Toradora")));
+
+    let f3 = "[SweetSub][Dungeon Meshi][01-24][WebRip][1080p][CHS].mp4";
+    let c3 = build_search_query_candidates(f3, &clean_query_name(f3).0);
+    assert!(
+        c3.iter().any(|c| c.eq_ignore_ascii_case("Dungeon Meshi")),
+        "cands={:?}",
+        c3
+    );
+}
+
+#[test]
+fn test_phase2_popularity_tiebreak_and_alias_verification() {
+    use crate::tmdb_client::{
+        score_and_rank_matches, score_and_rank_matches_with_aliases, MatchConfidence,
+    };
+
+    // Popularity/votes break exact title+year ties over obscure short entries
+    let mut ties = vec![
+        TMDBMatch {
+            tmdb_id: 9001,
+            media_type: MediaType::Movie,
+            title: "沙丘".into(),
+            original_title: "Dune".into(),
+            year: "2021".into(),
+            popularity: 0.8,
+            vote_count: 2,
+            ..TMDBMatch::default()
+        },
+        TMDBMatch {
+            tmdb_id: 438631,
+            media_type: MediaType::Movie,
+            title: "沙丘".into(),
+            original_title: "Dune".into(),
+            year: "2021".into(),
+            popularity: 120.5,
+            vote_count: 11000,
+            ..TMDBMatch::default()
+        },
+    ];
+    let conf = score_and_rank_matches(
+        &mut ties,
+        &["Dune".into()],
+        Some("2021"),
+        Some(MediaType::Movie),
+    );
+    assert_eq!(conf, MatchConfidence::High);
+    assert_eq!(ties[0].tmdb_id, 438631);
+
+    // Secondary alias lookup rescues Traditional Chinese HK/TW localized titles (e.g. 神隱少女 -> 千与千寻)
+    let mut aliased = vec![TMDBMatch {
+        tmdb_id: 129,
+        media_type: MediaType::Movie,
+        title: "千与千寻".into(),
+        original_title: "千と千尋の神隠し".into(),
+        year: "2001".into(),
+        popularity: 95.0,
+        vote_count: 16000,
+        ..TMDBMatch::default()
+    }];
+    let c_before = score_and_rank_matches(
+        &mut aliased,
+        &["神隱少女".into()],
+        Some("2001"),
+        Some(MediaType::Movie),
+    );
+    assert_eq!(c_before, MatchConfidence::Low);
+
+    let mut alias_map = HashMap::new();
+    alias_map.insert(
+        (MediaType::Movie, 129),
+        vec!["神隱少女".into(), "Spirited Away".into()],
+    );
+    let c_after = score_and_rank_matches_with_aliases(
+        &mut aliased,
+        &["神隱少女".into()],
+        Some("2001"),
+        Some(MediaType::Movie),
+        &alias_map,
+    );
+    assert_eq!(c_after, MatchConfidence::High);
+}
+
+#[test]
+fn test_phase2_air_date_episodes_and_episode_groups() {
+    use crate::tmdb_client::{EpisodeDetail, EpisodeGroupEntry};
+
+    assert_eq!(extract_air_date("Running.Man.2024-03-10.1080p.mkv"), Some("2024-03-10".into()));
+    assert_eq!(extract_air_date("天天向上.20230512.HDTV.mp4"), Some("2023-05-12".into()));
+    assert_eq!(extract_air_date("BadDate.20241345.mkv"), None);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_airdate_{}", stamp));
+    let show_dir = root.join("Running Man (2010)");
+    let extras_dir = root.join("_extras");
+    fs::create_dir_all(&show_dir).unwrap();
+    fs::write(show_dir.join("Running Man 2024-03-10.mp4"), b"v").unwrap();
+    fs::write(show_dir.join("Running Man 2024-03-10.nfo"), b"<nfo/>").unwrap();
+
+    assert!(dir_looks_like_tv(&show_dir));
+
+    let plan = FolderPlan {
+        src_dir: show_dir.clone(),
+        src_dirs: vec![show_dir.clone()],
+        src_files: Vec::new(),
+        target_parent_dir: root.clone(),
+        folder_name: "Running Man (2010)".into(),
+        query: "Running Man".into(),
+        year_hint: Some("2010".into()),
+        media_type: MediaType::Tv,
+        display_title: "Running Man (2010)".into(),
+        tmdb_id: 33238,
+        season_override: None,
+        folder_season_overrides: BTreeMap::new(),
+        items: Vec::new(),
+        collisions: Vec::new(),
+        status: PlanStatus::Ready,
+        executed: false,
+    };
+    let opts = BuildPlanOptions {
+        archive_extras: true,
+        extras_root_dir: Some(&extras_dir),
+        ignore_metadata_files: true,
+        ..BuildPlanOptions::default()
+    };
+    let (items, cols) = build_plan_items_with_opts(&plan, &opts);
+    assert!(cols.is_empty());
+    // Must not dump air-date episode into Extras
+    assert!(!items.iter().any(|it| it.kind == ItemKind::Extra));
+
+    let resolved = resolve_air_date_episodes(items, "Running Man (2010)", &[15], |_| {
+        Ok(vec![EpisodeDetail {
+            season_number: 15,
+            episode_number: 695,
+            name: "特辑".into(),
+            air_date: "2024-03-10".into(),
+        }])
+    });
+    assert!(resolved.iter().any(|it| {
+        it.kind == ItemKind::Main
+            && (it.dst.ends_with("Season 15/Running Man S15E695.mp4")
+                || it.dst.ends_with("Season 15\\Running Man S15E695.mp4"))
+    }));
+    assert!(resolved
+        .iter()
+        .any(|it| it.kind == ItemKind::Metadata && it.dst.to_string_lossy().ends_with("S15E695.nfo")));
+
+    // Episode Group realignment (DVD S02E01..02 -> Aired S01E15..16)
+    let dvd_items = vec![
+        RenameItem {
+            src: root.join("S02/ep01.mkv"),
+            dst: root.join("Show/Season 02/Show S02E01.mkv"),
+            kind: ItemKind::Main,
+        },
+        RenameItem {
+            src: root.join("S02/ep02.mkv"),
+            dst: root.join("Show/Season 02/Show S02E02.mkv"),
+            kind: ItemKind::Main,
+        },
+    ];
+    let entries = vec![
+        EpisodeGroupEntry {
+            group_season: 2,
+            group_episode: 1,
+            aired_season: 1,
+            aired_episode: 15,
+            name: "Ep 15".into(),
+            air_date: String::new(),
+        },
+        EpisodeGroupEntry {
+            group_season: 2,
+            group_episode: 2,
+            aired_season: 1,
+            aired_episode: 16,
+            name: "Ep 16".into(),
+            air_date: String::new(),
+        },
+    ];
+    let grouped = reconcile_with_episode_group(&dvd_items, &entries).unwrap();
+    assert!(grouped[0].dst.ends_with("Show S01E15.mkv"));
+    assert!(grouped[1].dst.ends_with("Show S01E16.mkv"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_phase2_custom_rules_ignore_replace_and_force_map() {
+    use crate::config::{CustomRules, ScanMode};
+    use crate::planner::{collect_scan_targets_with_rules, lookup_forced_tmdb};
+
+    let json = r#"{
+        "ignore_patterns": ["[某网盘推广]", "regex:^★.*?★"],
+        "replace_rules": { "诡秘之主动画": "Lord of the Mysteries" },
+        "force_tmdb_map": {
+            "死神千年血战": "tv:30984",
+            "自建合集电影": { "media_type": "movie", "tmdb_id": 157336 }
+        }
+    }"#;
+    let rules: CustomRules = serde_json::from_str(json).unwrap();
+    let cleaned = apply_custom_text_rules("★限时分享★ [某网盘推广] 诡秘之主动画 (2025)", &rules);
+    assert_eq!(cleaned, "Lord of the Mysteries (2025)");
+
+    assert_eq!(
+        lookup_forced_tmdb(&rules, "死神千年血战 全4季", "死神千年血战", &[]),
+        Some((MediaType::Tv, 30984))
+    );
+    assert_eq!(
+        lookup_forced_tmdb(&rules, "自建合集电影 4K", "自建合集电影", &[]),
+        Some((MediaType::Movie, 157336))
+    );
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_rules_{}", stamp));
+    let sub = root.join("★限时分享★ [某网盘推广] 诡秘之主动画 (2025)");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("E01.mkv"), b"v").unwrap();
+    let (tgts, _) = collect_scan_targets_with_rules(&root, ScanMode::Batch, &[], &rules);
+    assert_eq!(tgts.len(), 1);
+    assert_eq!(tgts[0].query, "Lord of the Mysteries");
+    assert_eq!(tgts[0].year_hint.as_deref(), Some("2025"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_phase3_cli_parsing_watch_debounce_and_incomplete_filter() {
+    use crate::config::TransferMode;
+    use crate::headless::{
+        is_incomplete_download_name, parse_cli_args, path_has_incomplete_download, CliAction,
+        WatchDebouncer,
+    };
+    use std::time::{Duration, Instant};
+
+    assert_eq!(parse_cli_args(&[]), Ok(CliAction::Gui));
+    assert_eq!(parse_cli_args(&["--help".into()]), Ok(CliAction::Help));
+
+    let auto = parse_cli_args(&[
+        "--auto-run".into(),
+        "D:/DL".into(),
+        "--output".into(),
+        "D:/Media".into(),
+        "--mode".into(),
+        "hardlink".into(),
+        "--dry-run".into(),
+    ])
+    .unwrap();
+    match auto {
+        CliAction::AutoRun(o) => {
+            assert_eq!(o.target_dir, PathBuf::from("D:/DL"));
+            assert_eq!(o.output_dir, Some(PathBuf::from("D:/Media")));
+            assert_eq!(o.transfer_mode, Some(TransferMode::Hardlink));
+            assert!(o.dry_run);
+        }
+        other => panic!("unexpected {:?}", other),
+    }
+
+    assert!(parse_cli_args(&["--auto-run".into(), "a".into(), "--watch".into(), "b".into()]).is_err());
+
+    assert!(is_incomplete_download_name("movie.mkv.!qB"));
+    assert!(is_incomplete_download_name("ep01.part"));
+    assert!(is_incomplete_download_name("download.tmp"));
+    assert!(!is_incomplete_download_name("movie.mkv"));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_watch_{}", stamp));
+    let item_dir = root.join("Inception (2010)");
+    let q_dir = root.join("_待人工核对");
+    fs::create_dir_all(&item_dir).unwrap();
+    fs::create_dir_all(&q_dir).unwrap();
+    fs::write(q_dir.join("ignored.mkv"), b"q").unwrap();
+
+    let temp_file = item_dir.join("Inception.mkv.!qB");
+    fs::write(&temp_file, b"part1").unwrap();
+    assert!(path_has_incomplete_download(&item_dir));
+
+    let mut debouncer = WatchDebouncer::new(Duration::from_secs(10));
+    let t0 = Instant::now();
+    // Blocked while incomplete file exists
+    assert!(debouncer.poll_ready(&root, t0, "_待人工核对").is_empty());
+
+    // Finish download and verify 10s stability debounce
+    let final_file = item_dir.join("Inception.mkv");
+    fs::rename(&temp_file, &final_file).unwrap();
+    assert!(debouncer.poll_ready(&root, t0, "_待人工核对").is_empty());
+    assert!(debouncer
+        .poll_ready(&root, t0 + Duration::from_secs(5), "_待人工核对")
+        .is_empty());
+    let ready = debouncer.poll_ready(&root, t0 + Duration::from_secs(10), "_待人工核对");
+    assert_eq!(ready, vec![item_dir.clone()]);
+    // Already dispatched, won't re-trigger while unchanged
+    assert!(debouncer
+        .poll_ready(&root, t0 + Duration::from_secs(20), "_待人工核对")
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_phase3_tiered_release_quarantine_and_minimal_nfo() {
+    use crate::headless::{
+        inspect_target_conflicts, is_plan_auto_approved, quarantine_needs_review,
+        write_minimal_nfo_if_missing,
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("tmdb_renamer_phase3_{}", stamp));
+    let watch_root = root.join("watch");
+    let doubtful_dir = watch_root.join("Mystery Show");
+    let lib_movie = root.join("Lib/Interstellar (2014)");
+    fs::create_dir_all(&doubtful_dir).unwrap();
+    fs::create_dir_all(&lib_movie).unwrap();
+    fs::write(doubtful_dir.join("ep01.mkv"), b"v").unwrap();
+
+    // Minimal NFO write when absent, no-op when existing
+    assert_eq!(
+        write_minimal_nfo_if_missing(
+            &lib_movie,
+            MediaType::Movie,
+            157336,
+            "Interstellar (2014)",
+            "2014"
+        ),
+        Ok(true)
+    );
+    let nfo_text = fs::read_to_string(lib_movie.join("movie.nfo")).unwrap();
+    assert!(nfo_text.contains("<tmdbid>157336</tmdbid>"));
+    assert!(nfo_text.contains("<title>Interstellar</title>"));
+    assert_eq!(
+        write_minimal_nfo_if_missing(
+            &lib_movie,
+            MediaType::Movie,
+            157336,
+            "Interstellar (2014)",
+            "2014"
+        ),
+        Ok(false)
+    );
+
+    // Target conflict detection & quarantine isolation
+    let dst_existing = lib_movie.join("Interstellar (2014).mkv");
+    fs::write(&dst_existing, b"existing").unwrap();
+    let mut fp_conflict = FolderPlan {
+        src_dir: doubtful_dir.clone(),
+        src_dirs: vec![doubtful_dir.clone()],
+        src_files: Vec::new(),
+        target_parent_dir: root.join("Lib"),
+        folder_name: "Mystery Show".into(),
+        query: "Mystery Show".into(),
+        year_hint: None,
+        media_type: MediaType::Movie,
+        display_title: "Interstellar (2014)".into(),
+        tmdb_id: 157336,
+        season_override: None,
+        folder_season_overrides: BTreeMap::new(),
+        items: vec![RenameItem {
+            src: doubtful_dir.join("ep01.mkv"),
+            dst: dst_existing,
+            kind: ItemKind::Main,
+        }],
+        collisions: Vec::new(),
+        status: PlanStatus::Ready,
+        executed: false,
+    };
+    assert!(is_plan_auto_approved(&fp_conflict));
+    inspect_target_conflicts(&mut fp_conflict);
+    assert_eq!(fp_conflict.status, PlanStatus::TargetExists(1));
+    assert!(!is_plan_auto_approved(&fp_conflict));
+
+    let q_dst = quarantine_needs_review(&fp_conflict, &watch_root, "_待人工核对")
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_dst, watch_root.join("_待人工核对/Mystery Show"));
+    assert!(q_dst.join("ep01.mkv").is_file());
+    assert!(!doubtful_dir.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_live_200_high_freq_netdisk_and_bt_fixes() {
+    // 1. Netdisk series collections & multi-part bundles
+    assert_eq!(clean_query_name("【电影】异形系列合集 4K").0, "异形");
+    assert_eq!(clean_query_name("【电影】生化危机系列合集").0, "生化危机");
+    assert_eq!(clean_query_name("【电影】终结者系列合集.英语中字4K").0, "终结者");
+    assert_eq!(
+        clean_query_name("【电影】哈利波特系列 八部合集典藏版（4K蓝光原盘REMUX）[496G]").0,
+        "哈利波特"
+    );
+    assert_eq!(clean_query_name("【电影】叶问 1-4合集【4K蓝光原盘REMUX】[202.2G]").0, "叶问");
+    assert_eq!(clean_query_name("【电视剧】琅琊榜 两部合集 4K").0, "琅琊榜");
+
+    // 2. Category prefixes, compact genres/resolutions, season labels & years
+    let (q_guoman, y_guoman, _) = clean_query_name("国漫：大夏守墓人 (2026) 第21集");
+    assert_eq!(q_guoman, "大夏守墓人");
+    assert_eq!(y_guoman.as_deref(), Some("2026"));
+
+    assert_eq!(clean_query_name("一念永恒 完结季（2026） 4K 臻彩 S01E01 - E21").0, "一念永恒");
+    assert_eq!(clean_query_name("遮天 年番4（2026） 4K 更新至192集").0, "遮天");
+    assert_eq!(
+        clean_query_name("不为人知的故事 (2026)剧情 犯罪 4KHQHDR60FPS 更新12集").0,
+        "不为人知的故事"
+    );
+
+    // 3. Space-separated Simplified+Traditional pairs, cast editions, trailing season digits
+    let c_simp_trad = build_search_query_candidates("12怪盗 12怪盜 (2023)", "12怪盗 12怪盜");
+    assert!(c_simp_trad.iter().any(|c| c == "12怪盗"));
+
+    let c_cast = build_search_query_candidates("神雕侠侣（1995）古天乐李若彤版", "神雕侠侣 古天乐李若彤版");
+    assert!(c_cast.iter().any(|c| c == "神雕侠侣"));
+
+    let c_cang = build_search_query_candidates("沧元图3(2026)4K", "沧元图3");
+    assert!(c_cang.iter().any(|c| c == "沧元图"));
+
+    // 4. BT HD1080/HD720, slash without spaces, file extensions & dash-episodes
+    assert_eq!(
+        clean_query_name("[Anon] Kamen Rider My-th 12 and CMs HD1080 x265 + One Shot MV").0,
+        "Kamen Rider My-th 12"
+    );
+    let c_kr = build_search_query_candidates(
+        "[Anon] Kamen Rider My-th 12 and CMs HD1080 x265",
+        "Kamen Rider My-th 12",
+    );
+    assert!(c_kr.iter().any(|c| c == "Kamen Rider My-th"));
+
+    let c_slash = build_search_query_candidates(
+        "[DBD-Raws][超电磁侠孔巴特拉V/Chou Denji Robo Combattler V][01-54TV全集+剧场版][1080P]",
+        "超电磁侠孔巴特拉V/Chou Denji Robo Combattler V",
+    );
+    assert!(c_slash.iter().any(|c| c == "超电磁侠孔巴特拉V"));
 }

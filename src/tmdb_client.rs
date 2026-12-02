@@ -7,7 +7,7 @@ use std::time::Duration;
 
 const BASE_URL: &str = "https://api.themoviedb.org/3";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TMDBMatch {
     pub tmdb_id: i64,
     pub media_type: MediaType,
@@ -15,6 +15,11 @@ pub struct TMDBMatch {
     pub original_title: String,
     pub year: String,
     pub overview: String,
+    pub genre_ids: Vec<i64>,
+    pub origin_country: Vec<String>,
+    pub original_language: String,
+    pub popularity: f64,
+    pub vote_count: i64,
 }
 
 impl TMDBMatch {
@@ -33,15 +38,52 @@ impl TMDBMatch {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct SeasonMeta {
+    pub season_number: i32,
+    pub name: String,
+    pub year: String,
+    pub episode_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TvMeta {
     pub title: String,
     pub original_title: String,
     pub year: String,
     pub seasons: HashMap<i32, String>,
+    pub season_details: HashMap<i32, SeasonMeta>,
 }
 
-type SeasonCacheMap = Arc<Mutex<HashMap<(i64, i32), HashMap<i32, String>>>>;
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeDetail {
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub name: String,
+    pub air_date: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeGroupSummary {
+    pub id: String,
+    pub name: String,
+    pub group_type: i32,
+    pub episode_count: i64,
+    pub group_count: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeGroupEntry {
+    pub group_season: i32,
+    pub group_episode: i32,
+    pub aired_season: i32,
+    pub aired_episode: i32,
+    pub name: String,
+    pub air_date: String,
+}
+
+type SeasonCacheMap = Arc<Mutex<HashMap<(i64, i32), Vec<EpisodeDetail>>>>;
 type SearchCacheMap = Arc<Mutex<HashMap<(String, String, Option<String>), Vec<TMDBMatch>>>>;
+type AliasCacheMap = Arc<Mutex<HashMap<(MediaType, i64), Vec<String>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchConfidence {
@@ -57,6 +99,7 @@ pub struct TMDBClient {
     season_cache: SeasonCacheMap,
     tv_meta_cache: Arc<Mutex<HashMap<i64, TvMeta>>>,
     search_cache: SearchCacheMap,
+    alias_cache: AliasCacheMap,
 }
 
 impl TMDBClient {
@@ -92,6 +135,7 @@ impl TMDBClient {
             season_cache: Arc::new(Mutex::new(HashMap::new())),
             tv_meta_cache: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Arc::new(Mutex::new(HashMap::new())),
+            alias_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -200,16 +244,39 @@ impl TMDBClient {
         };
 
         let mut mapping = HashMap::new();
+        let mut details = HashMap::new();
         if let Some(seasons) = data.get("seasons").and_then(|v| v.as_array()) {
             for s in seasons {
-                if let (Some(num), Some(name)) = (
-                    s.get("season_number").and_then(|v| v.as_i64()),
-                    s.get("name").and_then(|v| v.as_str()),
-                ) {
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty() {
-                        mapping.insert(num as i32, trimmed.to_string());
+                if let Some(num) = s.get("season_number").and_then(|v| v.as_i64()) {
+                    let s_num = num as i32;
+                    let name = s
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() {
+                        mapping.insert(s_num, name.clone());
                     }
+                    let s_date = s.get("air_date").and_then(|v| v.as_str()).unwrap_or("");
+                    let s_year = if s_date.len() >= 4 {
+                        s_date[..4].to_string()
+                    } else {
+                        String::new()
+                    };
+                    let ep_cnt = s
+                        .get("episode_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    details.insert(
+                        s_num,
+                        SeasonMeta {
+                            season_number: s_num,
+                            name,
+                            year: s_year,
+                            episode_count: ep_cnt,
+                        },
+                    );
                 }
             }
         }
@@ -219,6 +286,7 @@ impl TMDBClient {
             original_title,
             year,
             seasons: mapping,
+            season_details: details,
         };
         if let Ok(mut cache) = self.tv_meta_cache.lock() {
             cache.insert(tmdb_id, meta.clone());
@@ -231,11 +299,11 @@ impl TMDBClient {
         self.get_tv_meta(tmdb_id).map(|m| m.seasons)
     }
 
-    pub fn get_season_episodes(
+    pub fn get_season_episode_details(
         &self,
         tmdb_id: i64,
         season_number: i32,
-    ) -> Result<HashMap<i32, String>, String> {
+    ) -> Result<Vec<EpisodeDetail>, String> {
         if let Ok(cache) = self.season_cache.lock() {
             if let Some(hit) = cache.get(&(tmdb_id, season_number)) {
                 return Ok(hit.clone());
@@ -247,31 +315,208 @@ impl TMDBClient {
             Ok(v) => v,
             Err(e) if e == "HTTP 404" => {
                 if let Ok(mut cache) = self.season_cache.lock() {
-                    cache.insert((tmdb_id, season_number), HashMap::new());
+                    cache.insert((tmdb_id, season_number), Vec::new());
                 }
-                return Ok(HashMap::new());
+                return Ok(Vec::new());
             }
             Err(e) => return Err(e),
         };
 
-        let mut mapping = HashMap::new();
+        let mut details = Vec::new();
         if let Some(eps) = data.get("episodes").and_then(|v| v.as_array()) {
             for ep in eps {
                 if let Some(num) = ep.get("episode_number").and_then(|v| v.as_i64()) {
-                    let trimmed = ep
+                    let s_num = ep
+                        .get("season_number")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or(season_number);
+                    let name = ep
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .trim();
-                    mapping.insert(num as i32, trimmed.to_string());
+                        .trim()
+                        .to_string();
+                    let air_date = ep
+                        .get("air_date")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    details.push(EpisodeDetail {
+                        season_number: s_num,
+                        episode_number: num as i32,
+                        name,
+                        air_date,
+                    });
                 }
             }
         }
 
         if let Ok(mut cache) = self.season_cache.lock() {
-            cache.insert((tmdb_id, season_number), mapping.clone());
+            cache.insert((tmdb_id, season_number), details.clone());
         }
-        Ok(mapping)
+        Ok(details)
+    }
+
+    pub fn get_season_episodes(
+        &self,
+        tmdb_id: i64,
+        season_number: i32,
+    ) -> Result<HashMap<i32, String>, String> {
+        let details = self.get_season_episode_details(tmdb_id, season_number)?;
+        Ok(details
+            .into_iter()
+            .map(|d| (d.episode_number, d.name))
+            .collect())
+    }
+
+    pub fn get_tv_episode_groups(&self, tmdb_id: i64) -> Result<Vec<EpisodeGroupSummary>, String> {
+        let path = format!("/tv/{}/episode_groups", tmdb_id);
+        let data = match self.get_json(&path, &[]) {
+            Ok(v) => v,
+            Err(e) if e == "HTTP 404" => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = data.get("results").and_then(|v| v.as_array()) {
+            for g in arr {
+                let id = g.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                out.push(EpisodeGroupSummary {
+                    id,
+                    name: g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                    group_type: g.get("type").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    episode_count: g.get("episode_count").and_then(|v| v.as_i64()).unwrap_or(0),
+                    group_count: g.get("group_count").and_then(|v| v.as_i64()).unwrap_or(0),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_episode_group_entries(&self, group_id: &str) -> Result<Vec<EpisodeGroupEntry>, String> {
+        let path = format!("/tv/episode_group/{}", group_id);
+        let data = match self.get_json(&path, &[("language", "zh-CN")]) {
+            Ok(v) => v,
+            Err(e) if e == "HTTP 404" => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut groups_raw: Vec<&Value> = data
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        groups_raw.sort_by_key(|g| g.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX));
+
+        let mut out = Vec::new();
+        let mut next_season = 1i32;
+        for g in groups_raw {
+            let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let low = gname.to_ascii_lowercase();
+            let g_season = if low == "specials" || low == "ova" || gname == "特别篇" {
+                0
+            } else {
+                let assigned = next_season;
+                next_season += 1;
+                assigned
+            };
+
+            let mut eps_raw: Vec<(i64, usize, &Value)> = g
+                .get("episodes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .map(|(idx, ep)| {
+                            let ord = ep.get("order").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                            (ord, idx, ep)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            eps_raw.sort_by_key(|(ord, idx, _)| (*ord, *idx));
+
+            for (pos, (_, _, ep)) in eps_raw.into_iter().enumerate() {
+                let aired_season = ep.get("season_number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let aired_episode = ep.get("episode_number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let name = ep.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let air_date = ep.get("air_date").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                out.push(EpisodeGroupEntry {
+                    group_season: g_season,
+                    group_episode: (pos + 1) as i32,
+                    aired_season,
+                    aired_episode,
+                    name,
+                    air_date,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch alternative titles and `zh-TW`/`zh-HK`/`en-US`/`ja-JP` translations for secondary disambiguation.
+    pub fn fetch_candidate_aliases(&self, tmdb_id: i64, media_type: MediaType) -> Vec<String> {
+        if let Ok(cache) = self.alias_cache.lock() {
+            if let Some(hit) = cache.get(&(media_type, tmdb_id)) {
+                return hit.clone();
+            }
+        }
+
+        let mut aliases: Vec<String> = Vec::new();
+        let mut push_alias = |raw: &str| {
+            let t = raw.trim();
+            if !t.is_empty() && !aliases.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                aliases.push(t.to_string());
+            }
+        };
+
+        let alt_path = match media_type {
+            MediaType::Movie => format!("/movie/{}/alternative_titles", tmdb_id),
+            MediaType::Tv => format!("/tv/{}/alternative_titles", tmdb_id),
+        };
+        if let Ok(data) = self.get_json(&alt_path, &[]) {
+            for key in ["titles", "results"] {
+                if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
+                    for it in arr {
+                        if let Some(t) = it.get("title").and_then(|v| v.as_str()) {
+                            push_alias(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tr_path = match media_type {
+            MediaType::Movie => format!("/movie/{}/translations", tmdb_id),
+            MediaType::Tv => format!("/tv/{}/translations", tmdb_id),
+        };
+        if let Ok(data) = self.get_json(&tr_path, &[]) {
+            if let Some(arr) = data.get("translations").and_then(|v| v.as_array()) {
+                for it in arr {
+                    let lang = it.get("iso_639_1").and_then(|v| v.as_str()).unwrap_or("");
+                    let country = it.get("iso_3166_1").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(lang, "zh" | "en" | "ja" | "ko")
+                        || matches!(country, "TW" | "HK" | "CN" | "US" | "GB")
+                    {
+                        if let Some(d) = it.get("data") {
+                            for field in ["title", "name"] {
+                                if let Some(t) = d.get(field).and_then(|v| v.as_str()) {
+                                    push_alias(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut cache) = self.alias_cache.lock() {
+            cache.insert((media_type, tmdb_id), aliases.clone());
+        }
+        aliases
     }
 
     pub fn search(
@@ -325,62 +570,9 @@ impl TMDBClient {
                 let Some(mtype) = MediaType::from_api_str(resolved_str) else {
                     continue;
                 };
-                let id = match item.get("id").and_then(|v| v.as_i64()) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let title_zh = if mtype == MediaType::Tv {
-                    item.get("name")
-                } else {
-                    item.get("title")
+                if let Some(m) = parse_tmdb_item_match(item, mtype) {
+                    results.push(m);
                 }
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-
-                let orig = if mtype == MediaType::Tv {
-                    item.get("original_name")
-                } else {
-                    item.get("original_title")
-                }
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-
-                let date_str = if mtype == MediaType::Tv {
-                    item.get("first_air_date")
-                } else {
-                    item.get("release_date")
-                }
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-
-                let yr = if date_str.len() >= 4 {
-                    date_str[..4].to_string()
-                } else {
-                    String::new()
-                };
-
-                let overview: String = item
-                    .get("overview")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(120)
-                    .collect();
-
-                results.push(TMDBMatch {
-                    tmdb_id: id,
-                    media_type: mtype,
-                    title: if !title_zh.is_empty() {
-                        title_zh.to_string()
-                    } else {
-                        orig.to_string()
-                    },
-                    original_title: orig.to_string(),
-                    year: yr,
-                    overview,
-                });
             }
         }
         if let Some(yr) = year {
@@ -393,6 +585,155 @@ impl TMDBClient {
         }
         Ok(results)
     }
+
+    pub fn get_movie_by_id(&self, tmdb_id: i64) -> Result<Option<TMDBMatch>, String> {
+        let path = format!("/movie/{}", tmdb_id);
+        match self.get_json(&path, &[("language", "zh-CN")]) {
+            Ok(data) => Ok(parse_tmdb_item_match(&data, MediaType::Movie)),
+            Err(e) if e == "HTTP 404" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn get_tv_by_id(&self, tmdb_id: i64) -> Result<Option<TMDBMatch>, String> {
+        let path = format!("/tv/{}", tmdb_id);
+        match self.get_json(&path, &[("language", "zh-CN")]) {
+            Ok(data) => Ok(parse_tmdb_item_match(&data, MediaType::Tv)),
+            Err(e) if e == "HTTP 404" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn find_by_imdb_id(&self, imdb_id: &str) -> Result<Vec<TMDBMatch>, String> {
+        let path = format!("/find/{}", urlencoding::encode(imdb_id.trim()));
+        let data = self.get_json(
+            &path,
+            &[("external_source", "imdb_id"), ("language", "zh-CN")],
+        )?;
+        let mut results = Vec::new();
+        for (field, mtype) in [
+            ("movie_results", MediaType::Movie),
+            ("tv_results", MediaType::Tv),
+        ] {
+            if let Some(arr) = data.get(field).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(m) = parse_tmdb_item_match(item, mtype) {
+                        results.push(m);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+fn parse_tmdb_item_match(item: &Value, mtype: MediaType) -> Option<TMDBMatch> {
+    let id = item.get("id").and_then(|v| v.as_i64())?;
+    let title_zh = if mtype == MediaType::Tv {
+        item.get("name")
+    } else {
+        item.get("title")
+    }
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim();
+
+    let orig = if mtype == MediaType::Tv {
+        item.get("original_name")
+    } else {
+        item.get("original_title")
+    }
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim();
+
+    let date_str = if mtype == MediaType::Tv {
+        item.get("first_air_date")
+    } else {
+        item.get("release_date")
+    }
+    .and_then(|v| v.as_str())
+    .unwrap_or("");
+
+    let yr = if date_str.len() >= 4 {
+        date_str[..4].to_string()
+    } else {
+        String::new()
+    };
+
+    let overview: String = item
+        .get("overview")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect();
+
+    let mut genre_ids: Vec<i64> = Vec::new();
+    if let Some(arr) = item.get("genre_ids").and_then(|v| v.as_array()) {
+        for g in arr {
+            if let Some(gid) = g.as_i64() {
+                genre_ids.push(gid);
+            }
+        }
+    } else if let Some(arr) = item.get("genres").and_then(|v| v.as_array()) {
+        for g in arr {
+            if let Some(gid) = g.get("id").and_then(|v| v.as_i64()) {
+                genre_ids.push(gid);
+            }
+        }
+    }
+
+    let mut origin_country: Vec<String> = Vec::new();
+    if let Some(arr) = item.get("origin_country").and_then(|v| v.as_array()) {
+        for c in arr {
+            if let Some(cs) = c.as_str() {
+                let u = cs.trim().to_ascii_uppercase();
+                if !u.is_empty() && !origin_country.contains(&u) {
+                    origin_country.push(u);
+                }
+            }
+        }
+    }
+    if origin_country.is_empty() {
+        if let Some(arr) = item.get("production_countries").and_then(|v| v.as_array()) {
+            for c in arr {
+                if let Some(cs) = c.get("iso_3166_1").and_then(|v| v.as_str()) {
+                    let u = cs.trim().to_ascii_uppercase();
+                    if !u.is_empty() && !origin_country.contains(&u) {
+                        origin_country.push(u);
+                    }
+                }
+            }
+        }
+    }
+
+    let original_language = item
+        .get("original_language")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let popularity = item.get("popularity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let vote_count = item.get("vote_count").and_then(|v| v.as_i64()).unwrap_or(0);
+
+    Some(TMDBMatch {
+        tmdb_id: id,
+        media_type: mtype,
+        title: if !title_zh.is_empty() {
+            title_zh.to_string()
+        } else {
+            orig.to_string()
+        },
+        original_title: orig.to_string(),
+        year: yr,
+        overview,
+        genre_ids,
+        origin_country,
+        original_language,
+        popularity,
+        vote_count,
+    })
 }
 
 /// Stable-sort TMDB candidates by proximity to `year_hint` (exact -> ±1 yr -> ±2 yrs -> rest).
@@ -522,13 +863,13 @@ pub fn title_similarity(a: &str, b: &str) -> f32 {
 }
 
 /// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
-/// and TMDB's original relevance order. Returns `MatchConfidence::Low` when the best candidate
-/// appears unrelated (weak same-script overlap or large year discrepancy).
-pub fn score_and_rank_matches(
+/// popularity/vote-count tie-breaking, and optional alternative/translated titles.
+pub fn score_and_rank_matches_with_aliases(
     matches: &mut [TMDBMatch],
     queries: &[String],
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
+    extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
 ) -> MatchConfidence {
     if matches.is_empty() {
         return MatchConfidence::Low;
@@ -541,13 +882,17 @@ pub fn score_and_rank_matches(
         .map(|(idx, m)| {
             let mut comparable = false;
             let mut best_same_script_sim = 0.0_f32;
+            let alt_list = extra_aliases.get(&(m.media_type, m.tmdb_id));
             for q in queries {
                 let qt = q.trim();
                 if qt.is_empty() {
                     continue;
                 }
                 let (q_cjk, q_lat) = script_profile(qt);
-                for cand_t in [m.title.as_str(), m.original_title.as_str()] {
+                let cand_iter = [m.title.as_str(), m.original_title.as_str()]
+                    .into_iter()
+                    .chain(alt_list.into_iter().flat_map(|v| v.iter().map(|s| s.as_str())));
+                for cand_t in cand_iter {
                     if cand_t.trim().is_empty() {
                         continue;
                     }
@@ -588,8 +933,13 @@ pub fn score_and_rank_matches(
                 Some(pt) if pt == m.media_type => 0.06,
                 _ => 0.0,
             };
+            // Bounded log-smoothed tie-breaker so popular entries win ties over obscure short/fan entries
+            // without overriding stronger title or exact year matches.
+            let pop_bonus = (((1.0 + m.popularity.max(0.0)).ln() * 0.008)
+                + ((1.0 + m.vote_count.max(0) as f64).ln() * 0.006))
+                .min(0.055) as f32;
             let rank_bonus = 0.015 / ((idx + 1) as f32);
-            let total_score = effective_sim + yr_bonus + type_bonus + rank_bonus;
+            let total_score = effective_sim + yr_bonus + type_bonus + pop_bonus + rank_bonus;
             (idx, total_score, comparable, best_same_script_sim, yr_diff, m)
         })
         .collect();
@@ -613,4 +963,15 @@ pub fn score_and_rank_matches(
         *dst = m;
     }
     confidence
+}
+
+/// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
+/// popularity tie-breaking, and TMDB's original relevance order.
+pub fn score_and_rank_matches(
+    matches: &mut [TMDBMatch],
+    queries: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+) -> MatchConfidence {
+    score_and_rank_matches_with_aliases(matches, queries, year_hint, preferred_type, &HashMap::new())
 }
