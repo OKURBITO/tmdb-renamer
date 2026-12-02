@@ -31,6 +31,10 @@ fn test_clean_query_name_cases() {
     let (q, yr, _) = clean_query_name("Cyberpunk 2077 Edgerunners");
     assert_eq!(q, "Cyberpunk 2077 Edgerunners");
     assert_eq!(yr, None);
+
+    let (q, yr, _) = clean_query_name("Cyberpunk (2077)");
+    assert_eq!(q, "Cyberpunk (2077)");
+    assert_eq!(yr, None);
 }
 
 #[test]
@@ -231,16 +235,25 @@ fn test_mixed_src_dirs_and_src_files_and_id_tags_and_versions() {
         .unwrap_or(0);
     let root = std::env::temp_dir().join(format!("tmdb_renamer_mixed_{}", stamp));
     let s01_dir = root.join("Show S01");
-    fs::create_dir_all(&s01_dir).unwrap();
-    let f1 = s01_dir.join("Show.S01E01.1080p.mkv");
-    let f2 = root.join("Show.S02E01.2160p.HDR.mkv");
-    fs::write(&f1, b"").unwrap();
-    fs::write(&f2, b"").unwrap();
+    let scans_dir = s01_dir.join("Scans");
+    let extras = root.join("Extras");
+    fs::create_dir_all(&scans_dir).unwrap();
+
+    // S01E01 has TWO video versions -> preserves version tags; S02E01 has ONE video + un-tagged subtitle -> strips version tag so subtitle pairs cleanly
+    let f1_hd = s01_dir.join("Show.S01E01.1080p.mkv");
+    let f1_uhd = s01_dir.join("Show.S01E01.2160p.HDR.mkv");
+    let f2_uhd = root.join("Show.S02E01.2160p.DoVi.mkv");
+    let f2_sub = root.join("Show.S02E01.chs.ass");
+    let nfo = s01_dir.join("tvshow.nfo");
+    let scan_img = scans_dir.join("01.jpg");
+    for f in [&f1_hd, &f1_uhd, &f2_uhd, &f2_sub, &nfo, &scan_img] {
+        fs::write(f, b"").unwrap();
+    }
 
     let plan = FolderPlan {
         src_dir: s01_dir.clone(),
         src_dirs: vec![s01_dir.clone()],
-        src_files: vec![f2.clone()],
+        src_files: vec![f2_uhd.clone(), f2_sub.clone()],
         target_parent_dir: root.clone(),
         folder_name: "Show".into(),
         query: "Show".into(),
@@ -259,21 +272,69 @@ fn test_mixed_src_dirs_and_src_files_and_id_tags_and_versions() {
     let (items, cols) = build_plan_items_with_opts(
         &plan,
         &BuildPlanOptions {
-            archive_extras: false,
-            extras_root_dir: None,
+            archive_extras: true,
+            extras_root_dir: Some(&extras),
             apply_continuous_offset: false,
             custom_extra_dirs: &[],
             id_tag_mode: TmdbIdTagMode::Emby,
             keep_version_tag: true,
+            ignore_metadata_files: true,
         },
     );
-    assert!(cols.is_empty());
-    assert_eq!(items.len(), 2, "must include both src_dirs and src_files");
-    let paths: Vec<String> = items.iter().map(|i| i.dst.to_string_lossy().replace('\\', "/")).collect();
-    assert!(paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 01/Show S01E01 - 1080p.mkv")), "{:?}", paths);
-    assert!(paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 02/Show S02E01 - 2160p HDR.mkv")), "{:?}", paths);
+    assert!(cols.is_empty(), "collisions: {:?}", cols);
+    let paths: Vec<String> = items
+        .iter()
+        .map(|i| i.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 01/Show S01E01 - 1080p.mkv")),
+        "{:?}",
+        paths
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 01/Show S01E01 - 2160p HDR.mkv")),
+        "{:?}",
+        paths
+    );
+    // Single-version S02E01 omits version tag so video and un-tagged subtitle stay paired
+    assert!(
+        paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 02/Show S02E01.mkv")),
+        "{:?}",
+        paths
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("Show (2024) [tmdbid=98765]/Season 02/Show S02E01.chs.ass")),
+        "{:?}",
+        paths
+    );
+    // tvshow.nfo ignored (neither moved nor archived), while Scans/01.jpg still archived
+    assert!(!paths.iter().any(|p| p.ends_with("tvshow.nfo")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Scans/01.jpg")), "{:?}", paths);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_rename_history_load_and_pop() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let hp = std::env::temp_dir().join(format!("tmdb_hist_{}.jsonl", stamp));
+    append_rename_history(&hp, &[(PathBuf::from("a"), PathBuf::from("b"))]);
+    append_rename_history(&hp, &[(PathBuf::from("c"), PathBuf::from("d"))]);
+
+    let (ts, last) = load_last_rename_batch(&hp).unwrap().unwrap();
+    assert!(ts > 0);
+    assert_eq!(last, vec![(PathBuf::from("c"), PathBuf::from("d"))]);
+
+    pop_last_rename_batch(&hp).unwrap();
+    let (_, prev) = load_last_rename_batch(&hp).unwrap().unwrap();
+    assert_eq!(prev, vec![(PathBuf::from("a"), PathBuf::from("b"))]);
+
+    pop_last_rename_batch(&hp).unwrap();
+    assert!(load_last_rename_batch(&hp).unwrap().is_none());
+    let _ = fs::remove_file(&hp);
 }
 
 #[test]

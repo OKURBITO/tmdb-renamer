@@ -6,16 +6,17 @@ mod sequel;
 
 pub use episode::{
     detect_season, detect_season_in_text, extract_episode, extract_episode_range, extract_part_tag,
-    extract_version_tag, fmt_episode, has_explicit_sxe_season, is_extra_rel,
-    is_extra_rel_with_custom, is_special_folder_name,
+    extract_version_tag, fmt_episode, has_explicit_sxe_season, is_child_season_or_special_folder,
+    is_extra_rel, is_extra_rel_with_custom, is_special_folder_name,
 };
 pub use fs_ops::{
-    append_rename_history, prune_empty_ancestors_below, prune_empty_dirs, safe_move,
+    append_rename_history, load_last_rename_batch, pop_last_rename_batch,
+    prune_empty_ancestors_below, prune_empty_dirs, safe_move, RenameBatchRecord,
 };
 pub use query::{
     clean_file_group_query, clean_query_name, dir_looks_like_tv, is_media_filename,
     is_plausible_release_year, norm_path_str, path_key, sanitize_filename, split_ext_pair,
-    split_media_ext, SUB_EXT, VIDEO_EXT,
+    split_media_ext, METADATA_EXT, SUB_EXT, VIDEO_EXT,
 };
 pub use reconcile::{
     attach_episode_titles, attach_season_names, find_collision_map, find_item_collisions,
@@ -108,6 +109,7 @@ pub struct BuildPlanOptions<'a> {
     pub custom_extra_dirs: &'a [String],
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
+    pub ignore_metadata_files: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,6 +140,7 @@ pub fn build_multi_folder_items(
             custom_extra_dirs,
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
+            ignore_metadata_files: false,
         },
     )
 }
@@ -180,8 +183,69 @@ pub fn build_plan_items(
             custom_extra_dirs,
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
+            ignore_metadata_files: false,
         },
     )
+}
+
+struct RawMovieItem {
+    src_path: PathBuf,
+    part_suffix: String,
+    ver_suffix: String,
+    full_ext: String,
+    is_sub: bool,
+}
+
+struct RawTvItem {
+    src_path: PathBuf,
+    s: i32,
+    ep: String,
+    ep_end: Option<i32>,
+    part_tag: String,
+    ver_suffix: String,
+    full_ext: String,
+    is_sub: bool,
+}
+
+/// Only keep version tags when a slot actually has >= 2 video files; otherwise strip them so single-version
+/// videos and un-tagged subtitles share identical stems. When a slot has >= 2 versions, allow an un-tagged
+/// subtitle to inherit the unique sibling video version tag in its same source directory if unambiguous.
+fn resolve_slot_versions<K: Eq + std::hash::Hash + Clone>(
+    slots: &[(K, &Path, &str, bool)],
+) -> Vec<String> {
+    let mut vid_counts: HashMap<K, usize> = HashMap::new();
+    let mut dir_versions: HashMap<(K, String), Vec<String>> = HashMap::new();
+
+    for (key, src_path, ver, is_sub) in slots {
+        if !is_sub {
+            *vid_counts.entry(key.clone()).or_insert(0) += 1;
+            if !ver.is_empty() {
+                let dkey = src_path.parent().map(path_key).unwrap_or_default();
+                let list = dir_versions.entry((key.clone(), dkey)).or_default();
+                if !list.iter().any(|v| v == ver) {
+                    list.push((*ver).to_string());
+                }
+            }
+        }
+    }
+
+    slots
+        .iter()
+        .map(|(key, src_path, ver, is_sub)| {
+            let cnt = vid_counts.get(key).copied().unwrap_or(0);
+            if cnt <= 1 {
+                String::new()
+            } else if !*is_sub || !ver.is_empty() {
+                (*ver).to_string()
+            } else {
+                let dkey = src_path.parent().map(path_key).unwrap_or_default();
+                match dir_versions.get(&(key.clone(), dkey)) {
+                    Some(v) if v.len() == 1 => v[0].clone(),
+                    _ => String::new(),
+                }
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,7 +329,8 @@ fn build_items_core(
     }
 
     let mut items: Vec<RenameItem> = Vec::new();
-    let mut raw_tv: Vec<(PathBuf, i32, String, Option<i32>, String, String, String)> = Vec::new();
+    let mut raw_movies: Vec<RawMovieItem> = Vec::new();
+    let mut raw_tv: Vec<RawTvItem> = Vec::new();
 
     for (src_dir_key, src_folder_name, src_path, rel) in entries {
         let fname = match src_path.file_name().and_then(|s| s.to_str()) {
@@ -287,8 +352,20 @@ fn build_items_core(
             rel.clone()
         };
 
-        let is_media = VIDEO_EXT.contains(&ext_l.as_str()) || SUB_EXT.contains(&ext_l.as_str());
-        if is_extra_rel_with_custom(&parts, opts.custom_extra_dirs) || !is_media {
+        let is_video = VIDEO_EXT.contains(&ext_l.as_str());
+        let is_sub = SUB_EXT.contains(&ext_l.as_str());
+        let is_media = is_video || is_sub;
+        let is_explicit_extra = is_extra_rel_with_custom(&parts, opts.custom_extra_dirs)
+            || (multi_src
+                && !src_folder_name.is_empty()
+                && is_extra_rel_with_custom(
+                    &[src_folder_name.clone(), "x".to_string()],
+                    opts.custom_extra_dirs,
+                ));
+        if is_explicit_extra || !is_media {
+            if !is_explicit_extra && opts.ignore_metadata_files && METADATA_EXT.contains(&ext_l.as_str()) {
+                continue;
+            }
             if opts.archive_extras {
                 if let Some(ex_root) = opts.extras_root_dir {
                     if !ex_root.as_os_str().is_empty() {
@@ -311,11 +388,12 @@ fn build_items_core(
 
         if media_type == "movie" {
             let part_suffix = extract_movie_part(&stem);
-            let dst_name = format!("{}{}{}{}", safe_base_folder, part_suffix, ver_suffix, full_ext);
-            items.push(RenameItem {
-                src: src_path,
-                dst: target_parent_dir.join(&safe_folder).join(dst_name),
-                kind: ItemKind::Main,
+            raw_movies.push(RawMovieItem {
+                src_path,
+                part_suffix,
+                ver_suffix,
+                full_ext,
+                is_sub,
             });
         } else {
             let (ep, ep_end) = match extract_episode_range(&fname) {
@@ -349,16 +427,41 @@ fn build_items_core(
                 detected
             };
             let part_tag = extract_part_tag(&fname);
-            raw_tv.push((src_path, s, ep, ep_end, part_tag, ver_suffix, full_ext));
+            raw_tv.push(RawTvItem {
+                src_path,
+                s,
+                ep,
+                ep_end,
+                part_tag,
+                ver_suffix,
+                full_ext,
+                is_sub,
+            });
+        }
+    }
+
+    if !raw_movies.is_empty() {
+        let movie_slots: Vec<(String, &Path, &str, bool)> = raw_movies
+            .iter()
+            .map(|m| (m.part_suffix.clone(), m.src_path.as_path(), m.ver_suffix.as_str(), m.is_sub))
+            .collect();
+        let resolved_vers = resolve_slot_versions(&movie_slots);
+        for (m, eff_ver) in raw_movies.into_iter().zip(resolved_vers) {
+            let dst_name = format!("{}{}{}{}", safe_base_folder, m.part_suffix, eff_ver, m.full_ext);
+            items.push(RenameItem {
+                src: m.src_path,
+                dst: target_parent_dir.join(&safe_folder).join(dst_name),
+                kind: ItemKind::Main,
+            });
         }
     }
 
     if !raw_tv.is_empty() {
         let mut season_eps: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
-        for (_, s, ep, _, _, _, _) in &raw_tv {
-            if *s >= 1 && !ep.contains('.') {
-                if let Ok(n) = ep.parse::<i32>() {
-                    season_eps.entry(*s).or_default().push(n);
+        for item in &raw_tv {
+            if item.s >= 1 && !item.ep.contains('.') {
+                if let Ok(n) = item.ep.parse::<i32>() {
+                    season_eps.entry(item.s).or_default().push(n);
                 }
             }
         }
@@ -375,32 +478,54 @@ fn build_items_core(
             }
         }
 
-        for (src_path, s, ep, ep_end, part_tag, ver_suffix, full_ext) in raw_tv {
-            let (ep_fmt, end_suffix) = if let Some(&off) = offsets.get(&s) {
-                if !ep.contains('.') {
-                    let n = ep.parse::<i32>().unwrap_or(0) - off;
-                    let end_s = ep_end
-                        .map(|e2| format!("-E{:02}", (e2 - off).max(1)))
-                        .unwrap_or_default();
-                    (format!("{:02}", n), end_s)
+        let resolved_eps: Vec<(String, String)> = raw_tv
+            .iter()
+            .map(|item| {
+                if let Some(&off) = offsets.get(&item.s) {
+                    if !item.ep.contains('.') {
+                        let n = item.ep.parse::<i32>().unwrap_or(0) - off;
+                        let end_s = item
+                            .ep_end
+                            .map(|e2| format!("-E{:02}", (e2 - off).max(1)))
+                            .unwrap_or_default();
+                        (format!("{:02}", n), end_s)
+                    } else {
+                        (fmt_episode(&item.ep), String::new())
+                    }
                 } else {
-                    (fmt_episode(&ep), String::new())
+                    let end_s = item.ep_end.map(|e2| format!("-E{:02}", e2)).unwrap_or_default();
+                    (fmt_episode(&item.ep), end_s)
                 }
-            } else {
-                let end_s = ep_end.map(|e2| format!("-E{:02}", e2)).unwrap_or_default();
-                (fmt_episode(&ep), end_s)
-            };
+            })
+            .collect();
 
+        let tv_slots: Vec<_> = raw_tv
+            .iter()
+            .zip(resolved_eps.iter())
+            .map(|(item, (ep_fmt, end_suffix))| {
+                (
+                    (item.s, ep_fmt.clone(), end_suffix.clone(), item.part_tag.clone()),
+                    item.src_path.as_path(),
+                    item.ver_suffix.as_str(),
+                    item.is_sub,
+                )
+            })
+            .collect();
+        let resolved_vers = resolve_slot_versions(&tv_slots);
+
+        for ((item, (ep_fmt, end_suffix)), eff_ver) in
+            raw_tv.into_iter().zip(resolved_eps).zip(resolved_vers)
+        {
             let dst_name = format!(
                 "{} S{:02}E{}{}{}{}{}",
-                base_title, s, ep_fmt, end_suffix, part_tag, ver_suffix, full_ext
+                base_title, item.s, ep_fmt, end_suffix, item.part_tag, eff_ver, item.full_ext
             );
             let dst_path = target_parent_dir
                 .join(&safe_folder)
-                .join(format!("Season {:02}", s))
+                .join(format!("Season {:02}", item.s))
                 .join(dst_name);
             items.push(RenameItem {
-                src: src_path,
+                src: item.src_path,
                 dst: dst_path,
                 kind: ItemKind::Main,
             });

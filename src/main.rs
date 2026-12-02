@@ -23,8 +23,9 @@ mod gui {
 
     use tmdb_renamer::config::{AppConfig, MediaTypePref, ScanMode, TmdbIdTagMode};
     use tmdb_renamer::parser_rules::{
-        append_rename_history, build_plan_items_with_opts, find_collision_map, norm_path_str,
-        path_key, prune_empty_ancestors_below, prune_empty_dirs, safe_move, validate_all_plans,
+        append_rename_history, build_plan_items_with_opts, find_collision_map,
+        load_last_rename_batch, norm_path_str, path_key, pop_last_rename_batch,
+        prune_empty_ancestors_below, prune_empty_dirs, safe_move, validate_all_plans,
         BuildPlanOptions, FolderPlan, ItemKind,
     };
     use tmdb_renamer::planner::{
@@ -268,7 +269,7 @@ mod gui {
         },
         ManualApplyDone {
             idx: usize,
-            plan: FolderPlan,
+            plan: Box<FolderPlan>,
             warning: Option<String>,
         },
         ExecDone {
@@ -276,6 +277,15 @@ mod gui {
             moved: usize,
             errors: Vec<String>,
         },
+        UndoDone {
+            moved: usize,
+            errors: Vec<String>,
+        },
+    }
+
+    struct UndoConfirmModal {
+        timestamp: u64,
+        moves: Vec<(PathBuf, PathBuf)>,
     }
 
     struct ManualModal {
@@ -311,6 +321,8 @@ mod gui {
         rx: Receiver<WorkerMsg>,
         manual_modal: Option<ManualModal>,
         conflict_modal: Option<ConflictModal>,
+        undo_confirm: Option<UndoConfirmModal>,
+        has_undo_history: bool,
         confirm_exec: bool,
         popup_title: Option<String>,
         popup_body: String,
@@ -393,6 +405,11 @@ mod gui {
                 rx,
                 manual_modal: None,
                 conflict_modal: None,
+                undo_confirm: None,
+                has_undo_history: load_last_rename_batch(&AppConfig::history_path())
+                    .ok()
+                    .flatten()
+                    .is_some(),
                 confirm_exec: false,
                 popup_title: None,
                 popup_body: String::new(),
@@ -570,6 +587,7 @@ mod gui {
             let custom_extra_dirs = self.cfg.custom_extra_dirs.clone();
             let id_tag_mode = self.cfg.id_tag_mode;
             let keep_version_tag = self.cfg.keep_version_tag;
+            let ignore_metadata_files = self.cfg.ignore_metadata_files;
             let tx = self.tx.clone();
 
             thread::spawn(move || {
@@ -586,6 +604,7 @@ mod gui {
                     custom_extra_dirs: &custom_extra_dirs,
                     id_tag_mode,
                     keep_version_tag,
+                    ignore_metadata_files,
                 };
                 let (plans, warnings) =
                     run_scan_pipeline(&client, &media_dir, mode, mtype_pref, &cfg, |done, total| {
@@ -732,6 +751,7 @@ mod gui {
             let custom_extra_dirs = self.cfg.custom_extra_dirs.clone();
             let id_tag_mode = self.cfg.id_tag_mode;
             let keep_version_tag = self.cfg.keep_version_tag;
+            let ignore_metadata_files = self.cfg.ignore_metadata_files;
             let tx = self.tx.clone();
 
             thread::spawn(move || {
@@ -754,6 +774,7 @@ mod gui {
                     custom_extra_dirs: &custom_extra_dirs,
                     id_tag_mode,
                     keep_version_tag,
+                    ignore_metadata_files,
                 };
                 let (mut items, mut cols) = build_plan_items_with_opts(&plan, &opts);
                 let mut warns: Vec<String> = Vec::new();
@@ -787,7 +808,7 @@ mod gui {
 
                 let _ = tx.send(WorkerMsg::ManualApplyDone {
                     idx,
-                    plan,
+                    plan: Box::new(plan),
                     warning: if warns.is_empty() { None } else { Some(warns.join("；")) },
                 });
                 ctx.request_repaint();
@@ -850,7 +871,7 @@ mod gui {
                                 errors.push(format!("{} -> {}", it.src.display(), e));
                             }
                         }
-                        if processed % 5 == 0 || processed == total_files {
+                        if processed.is_multiple_of(5) || processed == total_files {
                             let _ = tx.send(WorkerMsg::Status(format!(
                                 "正在执行重命名: {}/{}...",
                                 processed, total_files
@@ -881,6 +902,108 @@ mod gui {
                     moved,
                     errors,
                 });
+                ctx.request_repaint();
+            });
+        }
+
+        fn prepare_undo(&mut self) {
+            match load_last_rename_batch(&AppConfig::history_path()) {
+                Ok(Some((timestamp, moves))) => {
+                    self.undo_confirm = Some(UndoConfirmModal { timestamp, moves });
+                }
+                Ok(None) => {
+                    self.has_undo_history = false;
+                    self.show_popup("提示", "暂无可撤销的重命名历史记录。".to_string());
+                }
+                Err(e) => {
+                    self.show_popup("提示", e);
+                }
+            }
+        }
+
+        fn start_undo(&mut self, moves: Vec<(PathBuf, PathBuf)>, ctx: egui::Context) {
+            if moves.is_empty() {
+                return;
+            }
+            self.busy = true;
+            let total = moves.len();
+            self.status = format!("正在撤销上次重命名: 0/{}...", total);
+            let tx = self.tx.clone();
+
+            thread::spawn(move || {
+                let mut moved = 0usize;
+                let mut processed = 0usize;
+                let mut errors: Vec<String> = Vec::new();
+                let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+                let mut candidate_empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+                let mut removed_dirs: Vec<PathBuf> = Vec::new();
+
+                for (orig_src, cur_dst) in moves.iter().rev() {
+                    processed += 1;
+                    if let Some(p) = orig_src.parent() {
+                        touched_dirs.insert(p.to_path_buf());
+                    }
+                    if let Some(p) = cur_dst.parent() {
+                        touched_dirs.insert(p.to_path_buf());
+                        candidate_empty_dirs.insert(p.to_path_buf());
+                        if let Some(pp) = p.parent() {
+                            touched_dirs.insert(pp.to_path_buf());
+                        }
+                    }
+
+                    // Idempotent rollback: skip files already restored cleanly on a prior retry
+                    if !cur_dst.exists() && orig_src.exists() {
+                        continue;
+                    }
+                    if !cur_dst.exists() {
+                        errors.push(format!("找不到当前文件: {}", cur_dst.display()));
+                        continue;
+                    }
+                    match safe_move(cur_dst, orig_src) {
+                        Ok(true) => moved += 1,
+                        Ok(false) => {}
+                        Err(e) => errors.push(format!("{} -> {}", cur_dst.display(), e)),
+                    }
+                    if processed.is_multiple_of(5) || processed == total {
+                        let _ = tx.send(WorkerMsg::Status(format!(
+                            "正在撤销重命名: {}/{}...",
+                            processed, total
+                        )));
+                        ctx.request_repaint();
+                    }
+                }
+
+                // Prune empty Season/Show folders left behind after rollback (deepest first)
+                let mut dirs_vec: Vec<PathBuf> = candidate_empty_dirs.into_iter().collect();
+                for d in &dirs_vec.clone() {
+                    if let Some(p) = d.parent() {
+                        if d.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.starts_with("Season "))
+                            .unwrap_or(false)
+                        {
+                            dirs_vec.push(p.to_path_buf());
+                        }
+                    }
+                }
+                dirs_vec.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+                for dp in dirs_vec {
+                    let is_empty = fs::read_dir(&dp)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty && fs::remove_dir(&dp).is_ok() {
+                        removed_dirs.push(dp);
+                    }
+                }
+
+                if errors.is_empty() {
+                    let _ = pop_last_rename_batch(&AppConfig::history_path());
+                }
+                if moved > 0 || !removed_dirs.is_empty() {
+                    notify_explorer_refresh(&touched_dirs, &removed_dirs);
+                }
+
+                let _ = tx.send(WorkerMsg::UndoDone { moved, errors });
                 ctx.request_repaint();
             });
         }
@@ -942,7 +1065,7 @@ mod gui {
                         self.busy = false;
                         if idx < self.plans.len() {
                             let title = plan.display_title.clone();
-                            self.plans[idx] = plan;
+                            self.plans[idx] = *plan;
                             validate_all_plans(&mut self.plans, true);
                             self.rebuild_preview_cache();
                             let ready = self.ready_count();
@@ -956,6 +1079,10 @@ mod gui {
                         self.busy = false;
                         self.plans = plans;
                         self.rebuild_preview_cache();
+                        self.has_undo_history = load_last_rename_batch(&AppConfig::history_path())
+                            .ok()
+                            .flatten()
+                            .is_some();
                         if errors.is_empty() {
                             self.status = format!("全部完成 · 共整理 {} 个文件", moved);
                             self.show_popup("全部完成", format!("重命名完成！共整理 {} 个文件。", moved));
@@ -965,6 +1092,35 @@ mod gui {
                             self.show_popup(
                                 "部分完成",
                                 format!("成功移动 {} 个文件，发生 {} 个错误：\n{}", moved, errors.len(), preview),
+                            );
+                        }
+                    }
+                    WorkerMsg::UndoDone { moved, errors } => {
+                        self.busy = false;
+                        self.plans.clear();
+                        self.selected_idx = None;
+                        self.preview_rows.clear();
+                        self.has_undo_history = load_last_rename_batch(&AppConfig::history_path())
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if errors.is_empty() {
+                            self.status = format!("撤销完成 · 已还原 {} 个文件", moved);
+                            self.show_popup(
+                                "撤销完成",
+                                format!("已成功按历史日志原路还原 {} 个文件，可重新扫描预览。", moved),
+                            );
+                        } else {
+                            self.status = format!("撤销部分失败 · 还原 {} 个，失败 {} 个", moved, errors.len());
+                            let preview = errors.iter().take(8).cloned().collect::<Vec<_>>().join("\n");
+                            self.show_popup(
+                                "撤销部分失败",
+                                format!(
+                                    "已还原 {} 个文件，另有 {} 个文件还原失败（解决占用后可再次点击撤销）：\n{}",
+                                    moved,
+                                    errors.len(),
+                                    preview
+                                ),
                             );
                         }
                     }
@@ -1164,11 +1320,20 @@ mod gui {
                                 toggle_pill(
                                     ui,
                                     &mut self.cfg.keep_version_tag,
-                                    "保留多版本后缀（1080p/2160p/剪辑版）",
+                                    "保留多版本后缀",
                                     pal,
                                 )
                                 .on_hover_text(
-                                    "同一作品同时存在 1080p 与 2160p HDR 或导演剪辑版时，在末尾追加「 - 版本标签」实现多版本共存而不报重名冲突。",
+                                    "同一集或同一部电影存在 2 个及以上视频版本（如 1080p 与 2160p HDR）时保留「 - 版本标签」共存；单版本作品会自动省略后缀，确保无版本外挂字幕正常匹配。",
+                                );
+                                toggle_pill(
+                                    ui,
+                                    &mut self.cfg.ignore_metadata_files,
+                                    "保留已有元数据 (.nfo/海报)",
+                                    pal,
+                                )
+                                .on_hover_text(
+                                    "开启后跳过根目录与季目录下的 .nfo / 海报图片（如 poster.jpg、tvshow.nfo），不会当作非正片特典移入归档目录（Scans/CDs 内图集不受影响）。",
                                 );
                             });
                         });
@@ -1243,6 +1408,16 @@ mod gui {
                             };
                             if primary_btn(ui, !self.busy && ready > 0, &exec_lbl, pal.success) {
                                 self.confirm_exec = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.busy && self.has_undo_history,
+                                    egui::Button::new("↩ 撤销上次").min_size(Vec2::new(0.0, 30.0)),
+                                )
+                                .on_hover_text("读取 rename_history.jsonl 最近一次成功记录，将文件按原路径逆序恢复")
+                                .clicked()
+                            {
+                                self.prepare_undo();
                             }
                         });
                     });
@@ -1467,7 +1642,7 @@ mod gui {
 
             // Manual TMDB Search Modal
             let mut trigger_search = false;
-            let mut chosen: Option<(usize, String, TMDBMatch, Option<i32>, BTreeMap<String, Option<i32>>)> = None;
+            let mut chosen = None;
             let mut close_modal = false;
 
             if let Some(modal) = &mut self.manual_modal {
@@ -1689,6 +1864,58 @@ mod gui {
                     self.start_execute(ctx.clone());
                 } else if cancel {
                     self.confirm_exec = false;
+                }
+            }
+
+            // Confirm Undo Last Rename Modal
+            if let Some((ts, move_count, preview_lines)) = self.undo_confirm.as_ref().map(|u| {
+                let sample: Vec<String> = u
+                    .moves
+                    .iter()
+                    .take(4)
+                    .map(|(s, d)| format!("• {} → {}", d.file_name().and_then(|n| n.to_str()).unwrap_or(""), s.file_name().and_then(|n| n.to_str()).unwrap_or("")))
+                    .collect();
+                (u.timestamp, u.moves.len(), sample)
+            }) {
+                let mut do_undo = false;
+                let mut cancel_undo = false;
+                egui::Window::new("确认撤销上次重命名")
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(480.0)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "即将把最近一次重命名批次（记录时间戳 {} · 共 {} 个文件）按原路径逆序还原：",
+                            ts, move_count
+                        ));
+                        ui.add_space(6.0);
+                        for line in &preview_lines {
+                            ui.label(RichText::new(line).size(12.0).color(pal.text_secondary));
+                        }
+                        if move_count > preview_lines.len() {
+                            ui.label(
+                                RichText::new(format!("... 其余 {} 个文件", move_count - preview_lines.len()))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_btn(ui, true, "确认撤销", pal.warning) {
+                                do_undo = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel_undo = true;
+                            }
+                        });
+                    });
+                if do_undo {
+                    if let Some(u) = self.undo_confirm.take() {
+                        self.start_undo(u.moves, ctx.clone());
+                    }
+                } else if cancel_undo {
+                    self.undo_confirm = None;
                 }
             }
 

@@ -2,10 +2,10 @@ use crate::config::{MediaTypePref, ScanMode, TmdbIdTagMode};
 use crate::parser_rules::{
     attach_episode_titles, attach_season_names, build_plan_items_with_opts,
     build_sequel_base_names, build_sequel_search_queries, clean_file_group_query,
-    clean_query_name, detect_season_in_text, dir_looks_like_tv, find_item_collisions,
-    infer_merged_folder_seasons, is_extra_rel_with_custom, is_media_filename,
-    is_special_folder_name, path_key, reconcile_tv_episodes, score_sequel_candidate,
-    sequel_title_precheck, validate_all_plans, BuildPlanOptions, FolderPlan, ItemKind, RenameItem,
+    clean_query_name, dir_looks_like_tv, find_item_collisions, infer_merged_folder_seasons,
+    is_child_season_or_special_folder, is_extra_rel_with_custom, is_media_filename, path_key,
+    reconcile_tv_episodes, score_sequel_candidate, sequel_title_precheck, validate_all_plans,
+    BuildPlanOptions, FolderPlan, ItemKind, RenameItem,
 };
 use crate::tmdb_client::{sort_matches_by_year_hint, TMDBClient, TMDBMatch};
 use regex::Regex;
@@ -23,6 +23,7 @@ pub struct PlanExecConfig<'a> {
     pub custom_extra_dirs: &'a [String],
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
+    pub ignore_metadata_files: bool,
 }
 
 impl<'a> PlanExecConfig<'a> {
@@ -34,6 +35,7 @@ impl<'a> PlanExecConfig<'a> {
             custom_extra_dirs: self.custom_extra_dirs,
             id_tag_mode: self.id_tag_mode,
             keep_version_tag: self.keep_version_tag,
+            ignore_metadata_files: self.ignore_metadata_files,
         }
     }
 }
@@ -608,11 +610,15 @@ pub fn collect_scan_targets(
             raw_dirs.sort();
             loose_media.sort();
 
+            let parent_name = media_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
             let mut season_dirs = Vec::new();
             let mut work_dirs = Vec::new();
             for d in raw_dirs {
                 let d_name = d.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if detect_season_in_text(d_name).is_some() || is_special_folder_name(d_name) {
+                if is_child_season_or_special_folder(d_name, parent_name) {
                     season_dirs.push(d);
                 } else {
                     work_dirs.push(d);
@@ -722,6 +728,7 @@ pub fn collect_scan_targets(
     (targets, auto_single_loose_candidate)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn merge_and_lift_tv_plans<FS, FE>(
     plans: Vec<FolderPlan>,
     media_dir: &Path,
@@ -861,6 +868,22 @@ where
                 only.src_dir = media_dir.to_path_buf();
                 only.src_dirs = vec![media_dir.to_path_buf()];
                 only.src_files.clear();
+            } else if let Ok(rd) = fs::read_dir(media_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if !name.starts_with('.')
+                            && is_extra_rel_with_custom(
+                                &[name.to_string(), "x".to_string()],
+                                cfg.custom_extra_dirs,
+                            )
+                            && !only.src_dirs.contains(&p)
+                        {
+                            only.src_dirs.push(p);
+                        }
+                    }
+                }
             }
 
             let build_opts_lift = cfg.build_opts(only.media_type != "tv");
@@ -1097,6 +1120,7 @@ mod tests {
             custom_extra_dirs: &[],
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
+            ignore_metadata_files: false,
         };
         let out = merge_and_lift_tv_plans(
             vec![fp1, fp2],
@@ -1153,5 +1177,48 @@ mod tests {
         ];
         sort_matches_by_year_hint(&mut list, Some("2023"));
         assert_eq!(list.iter().map(|m| m.tmdb_id).collect::<Vec<_>>(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn test_auto_mode_routes_container_work_folders_vs_season_subfolders() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("tmdb_renamer_auto_route_{}", stamp));
+
+        // 1. Generic container folder ("临时") holding a work whose title contains "特别篇"
+        let temp_dir = root.join("临时");
+        let sp_work = temp_dir.join("孤独的美食家 2025除夕特别篇：续添饭菜，五郎亲自端上桌！");
+        fs::create_dir_all(&sp_work).unwrap();
+        fs::write(sp_work.join("孤独的美食家.2025除夕SP.2025.1080p官方中字.mp4"), b"").unwrap();
+
+        let (targets, is_single_loose) = collect_scan_targets(&temp_dir, ScanMode::Auto, &[]);
+        assert!(!is_single_loose);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].folder_name,
+            "孤独的美食家 2025除夕特别篇：续添饭菜，五郎亲自端上桌！"
+        );
+        assert_eq!(targets[0].src_dirs, vec![sp_work]);
+
+        // 2. Single series folder with pure Season / SP / annotated Season subfolders
+        let series_dir = root.join("SomeShow (2022)");
+        fs::create_dir_all(series_dir.join("Season 01（第一篇章）")).unwrap();
+        fs::create_dir_all(series_dir.join("SPs")).unwrap();
+        let (targets2, _) = collect_scan_targets(&series_dir, ScanMode::Auto, &[]);
+        assert_eq!(targets2.len(), 1);
+        assert_eq!(targets2[0].folder_name, "SomeShow (2022)");
+        assert_eq!(targets2[0].src_dirs, vec![series_dir.clone()]);
+
+        // 3. Single series folder with "[Group] Show [S1]" / "[Group] Show [S2]" subfolders sharing parent title
+        let split_root = root.join("[Sub] MyShow");
+        fs::create_dir_all(split_root.join("[Sub] MyShow [S1]")).unwrap();
+        fs::create_dir_all(split_root.join("[Sub] MyShow [S2]")).unwrap();
+        let (targets3, _) = collect_scan_targets(&split_root, ScanMode::Auto, &[]);
+        assert_eq!(targets3.len(), 1);
+        assert_eq!(targets3[0].folder_name, "[Sub] MyShow");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

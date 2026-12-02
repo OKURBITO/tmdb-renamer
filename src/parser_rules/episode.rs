@@ -1,7 +1,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::query::{split_media_ext, SUB_EXT};
+use super::query::split_media_ext;
 
 const EXTRA_DIRS: &[&str] = &[
     "cds", "scans", "fonts", "ncop&nced", "ncop", "nced", "pv", "pvs",
@@ -74,6 +74,64 @@ pub fn is_special_folder_name(text: &str) -> bool {
         Regex::new(r"(?i)(?:^|[^A-Za-z])(?:ova|oad|sp|sps|special|specials)(?:[^A-Za-z]|$)").unwrap()
     });
     re_sp.is_match(text) || text.contains("特别篇") || text.contains("番外")
+}
+
+/// Return true only when `folder_name` is a pure season/special subfolder label (e.g. `Season 01`, `Season 01（篇名）`, `S02`, `OVA`, `SP`, `特别篇`)
+/// OR shares the parent folder's cleaned series title (e.g. `[Group] Show [S1]` under `[Group] Show`).
+/// Prevents standalone works whose own title contains `特别篇`/`OVA`/`S02` inside a generic container folder (e.g. `临时`) from being misclassified as a child season of the container.
+pub fn is_child_season_or_special_folder(folder_name: &str, parent_name: &str) -> bool {
+    static RE_OUTER_BRACKETS: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAIL_ANNOTATION: OnceLock<Regex> = OnceLock::new();
+    static RE_PURE_SEASON: OnceLock<Regex> = OnceLock::new();
+    static RE_PURE_SPECIAL: OnceLock<Regex> = OnceLock::new();
+
+    let trimmed = folder_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let re_outer = RE_OUTER_BRACKETS
+        .get_or_init(|| Regex::new(r"^[\[【\(（]([^\[\]【】\(\)（）]+)[\]】\)）]$").unwrap());
+    let mut core = trimmed.to_string();
+    if let Some(c) = re_outer.captures(&core) {
+        core = c[1].trim().to_string();
+    }
+    let re_trail = RE_TRAIL_ANNOTATION
+        .get_or_init(|| Regex::new(r"[\s._-]*[\(（\[【][^\)）\]】]{1,40}[\)）\]】]\s*$").unwrap());
+    let without_trail = re_trail.replace(&core, "").trim().to_string();
+
+    let re_pure_s = RE_PURE_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)^(?:Season[\s._-]*0*\d{1,2}|S0*\d{1,2}|\d{1,2}(?:st|nd|rd|th)[\s._-]*Season|第[一二三四五六七八九十\d]+季)$")
+            .unwrap()
+    });
+    let re_pure_sp = RE_PURE_SPECIAL.get_or_init(|| {
+        Regex::new(r"(?i)^(?:OVA|OAD|SPs?|Specials?|Extras?|特别篇|番外|番外篇)(?:[\s._-]*\d{0,2})?$")
+            .unwrap()
+    });
+
+    if re_pure_s.is_match(&core)
+        || re_pure_sp.is_match(&core)
+        || (!without_trail.is_empty()
+            && (re_pure_s.is_match(&without_trail) || re_pure_sp.is_match(&without_trail)))
+    {
+        return true;
+    }
+
+    if !(detect_season_in_text(trimmed).is_some() || is_special_folder_name(trimmed)) {
+        return false;
+    }
+
+    let (parent_q, _, _) = super::query::clean_query_name(parent_name);
+    let (child_q, _, _) = super::query::clean_query_name(trimmed);
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.' | ':' | '：'))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let pn = norm(&parent_q);
+    let cn = norm(&child_q);
+    pn.chars().count() >= 2 && cn.chars().count() >= 2 && (cn.contains(&pn) || pn.contains(&cn))
 }
 
 pub fn detect_season(rel_parts: &[String], fname: &str, root_folder_name: &str) -> i32 {
@@ -280,8 +338,7 @@ pub fn is_extra_rel_with_custom(rel_parts: &[String], custom_extra_dirs: &[Strin
     if EXTRA_FILE_TAGS.iter().any(|t| fn_l.contains(t)) {
         return true;
     }
-    let (stem, ext) = split_media_ext(last);
-    let _ = (SUB_EXT, ext);
+    let (stem, _) = split_media_ext(last);
     let re_ew = RE_EXTRA_WORD.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[^A-Za-z])(?:sample|trailer|teaser|pv\d*|cm\d*|menu\d*|ncop\d*|nced\d*)(?:[^A-Za-z0-9]|$)").unwrap()
     });

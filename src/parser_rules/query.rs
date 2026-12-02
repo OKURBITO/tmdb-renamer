@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::episode::{
-    cn_num_to_i32, detect_season_in_text, extract_episode_range, is_special_folder_name,
+    detect_season_in_text, extract_episode_range, is_special_folder_name,
 };
 
 pub const VIDEO_EXT: &[&str] = &[".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv"];
 pub const SUB_EXT: &[&str] = &[
     ".ass", ".ssa", ".srt", ".vtt", ".sub", ".idx", ".sup", ".mks", ".mka",
 ];
+pub const METADATA_EXT: &[&str] = &[".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn"];
 
 const WIN_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL",
@@ -173,7 +174,20 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
 
     let mut s = re_lead.replace(orig, "").to_string();
     s = re_btech.replace_all(&s, " ").to_string();
-    s = re_byr.replace_all(&s, " ").to_string();
+    s = re_byr
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let valid_release_yr = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse::<i32>().ok())
+                .map(is_plausible_release_year)
+                .unwrap_or(false);
+            if valid_release_yr {
+                " ".to_string()
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .to_string();
 
     s = s.replace('_', " ");
     let chars: Vec<char> = s.chars().collect();
@@ -214,9 +228,6 @@ pub fn clean_query_name(folder_name: &str) -> (String, Option<String>, String) {
         }
     }
     s = re_tgrp.replace(&s, "").to_string();
-
-    // If an explicit release year was found before cleaning, don't let e.g. `2049` get wiped unnecessarily; already handled by bound check.
-    let _ = cn_num_to_i32;
 
     let final_q = s
         .split_whitespace()

@@ -16,6 +16,17 @@ fn next_unique_suffix() -> String {
     format!("{}_{}", stamp, seq)
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(windows))]
+    {
+        err.raw_os_error() == Some(18) // EXDEV
+    }
+}
+
 pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
     if src == dst {
         return Ok(false);
@@ -40,7 +51,13 @@ pub fn safe_move(src: &Path, dst: &Path) -> Result<bool, String> {
 
     match fs::rename(src, dst) {
         Ok(()) => Ok(true),
-        Err(_) => {
+        Err(rename_err) => {
+            if !is_cross_device_error(&rename_err) {
+                return Err(format!(
+                    "直接移动失败（文件可能正被下载器做种或播放器占用）: {}",
+                    rename_err
+                ));
+            }
             // Atomic cross-drive / SMB copy via temporary file to prevent half-written files on interruption
             let parent = dst.parent().unwrap_or_else(|| Path::new("."));
             let tmp_dst = parent.join(format!(".__tmdb_copy_tmp_{}__", next_unique_suffix()));
@@ -148,4 +165,59 @@ pub fn append_rename_history(history_path: &Path, moves: &[(PathBuf, PathBuf)]) 
         use std::io::Write;
         let _ = writeln!(file, "{}", line);
     }
+}
+
+pub type RenameBatchRecord = (u64, Vec<(PathBuf, PathBuf)>);
+
+/// Load the most recent batch of moves `(timestamp_unix, [(src, dst)])` from `rename_history.jsonl`.
+pub fn load_last_rename_batch(history_path: &Path) -> Result<Option<RenameBatchRecord>, String> {
+    if !history_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(history_path).map_err(|e| format!("读取历史记录失败: {}", e))?;
+    for raw_line in text.lines().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ts = val.get("timestamp_unix").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut moves = Vec::new();
+        if let Some(arr) = val.get("moves").and_then(|v| v.as_array()) {
+            for entry in arr {
+                if let (Some(s), Some(d)) = (
+                    entry.get("src").and_then(|v| v.as_str()),
+                    entry.get("dst").and_then(|v| v.as_str()),
+                ) {
+                    moves.push((PathBuf::from(s), PathBuf::from(d)));
+                }
+            }
+        }
+        if !moves.is_empty() {
+            return Ok(Some((ts, moves)));
+        }
+    }
+    Ok(None)
+}
+
+/// Remove the last valid batch record from `rename_history.jsonl` after undo completes cleanly.
+pub fn pop_last_rename_batch(history_path: &Path) -> Result<(), String> {
+    if !history_path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(history_path).map_err(|e| format!("读取历史记录失败: {}", e))?;
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    lines.pop();
+    let new_body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    fs::write(history_path, new_body).map_err(|e| format!("更新历史记录失败: {}", e))
 }

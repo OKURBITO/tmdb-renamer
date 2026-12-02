@@ -56,6 +56,7 @@ pub struct AppConfig {
     pub media_type: MediaTypePref,
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
+    pub ignore_metadata_files: bool,
     pub dark_mode: bool,
     pub custom_extra_dirs: Vec<String>,
 }
@@ -74,6 +75,7 @@ impl Default for AppConfig {
             media_type: MediaTypePref::Auto,
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
+            ignore_metadata_files: false,
             dark_mode: true,
             custom_extra_dirs: Vec::new(),
         }
