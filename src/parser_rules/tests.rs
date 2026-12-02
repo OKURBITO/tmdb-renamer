@@ -35,6 +35,60 @@ fn test_clean_query_name_cases() {
     let (q, yr, _) = clean_query_name("Cyberpunk (2077)");
     assert_eq!(q, "Cyberpunk (2077)");
     assert_eq!(yr, None);
+
+    // Real Nyaa/fansub formats: 10-bit hyphen, banners, batch/cour/dual-audio, strict TV file hints & fallback aliases
+    let (q, yr, _) = clean_query_name(
+        "[Anime Time] Bleach: Thousand-Year Blood War (Cour 4) Episodes 41-50 [1080p][HEVC 10-bit x265][Dual-Audio][ENG Sub] [Batch]",
+    );
+    assert_eq!(q, "Bleach: Thousand-Year Blood War");
+    assert_eq!(yr, None);
+
+    let (q, _, _) = clean_file_group_query(
+        "【喵萌奶茶屋】★10月新番★[药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto][56][1080p][简日双语].mkv",
+    );
+    assert_eq!(q, "药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto");
+    let cands = build_search_query_candidates(
+        "【喵萌奶茶屋】★10月新番★[药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto][56][1080p][简日双语].mkv",
+        &q,
+    );
+    assert!(cands.contains(&"药屋少女的呢喃".to_string()), "{:?}", cands);
+    assert!(cands.contains(&"Kusuriya no Hitorigoto".to_string()), "{:?}", cands);
+
+    let (q_rr, y_rr, g_rr) = clean_file_group_query(
+        "Red River (2026) S01E22 SUBFRENCH 1080p CR WEB-DL x264-Tsundere-Raws (VOSTFR, Sora wa Akai Kawa no Hotori).mkv",
+    );
+    assert_eq!(q_rr, "Red River");
+    assert_eq!(y_rr.as_deref(), Some("2026"));
+    assert_eq!(g_rr, "tv");
+
+    let cands_dora = build_search_query_candidates(
+        "[ZG] Doraemon Movie 43 - Nobita's Earth Symphony (2024) (BDRip 1080p)",
+        "Doraemon Movie 43 - Nobita's Earth Symphony",
+    );
+    assert!(
+        cands_dora.contains(&"Doraemon Nobita's Earth Symphony".to_string()),
+        "{:?}",
+        cands_dora
+    );
+
+    // Chinese cloud-drive naming: TMDB ID tag, CJK-adjacent tech tags, EP ranges, bilingual split, no pure-year fallback bug
+    let (q_inc, y_inc, _) = clean_query_name("盗梦空间 Inception (2010) [TMDB-272]");
+    assert_eq!(q_inc, "盗梦空间 Inception");
+    assert_eq!(y_inc.as_deref(), Some("2010"));
+    let cands_inc = build_search_query_candidates("盗梦空间 Inception (2010) [TMDB-272]", &q_inc);
+    assert!(!cands_inc.iter().any(|c| c == "2010"), "{:?}", cands_inc);
+    assert!(cands_inc.contains(&"盗梦空间".to_string()), "{:?}", cands_inc);
+
+    let (q_bh, y_bh, _) = clean_query_name("霸王别姬 (1993) 4K修复版 蓝光原盘REMUX 国语内封简繁");
+    assert_eq!(q_bh, "霸王别姬");
+    assert_eq!(y_bh.as_deref(), Some("1993"));
+
+    let (q_mc, y_mc, _) = clean_query_name("漫长的季节.2023.EP01-EP12.全12集.1080P.国语中字");
+    assert_eq!(q_mc, "漫长的季节");
+    assert_eq!(y_mc.as_deref(), Some("2023"));
+
+    let (q_gq, _, _) = clean_query_name("怪奇物语 第1-4季 4K 杜比视界 中英双字");
+    assert_eq!(q_gq, "怪奇物语");
 }
 
 #[test]

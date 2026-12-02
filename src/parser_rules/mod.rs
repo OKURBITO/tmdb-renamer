@@ -15,9 +15,10 @@ pub use fs_ops::{
     RenameBatchRecord,
 };
 pub use query::{
-    clean_file_group_query, clean_query_name, dir_looks_like_tv, is_media_filename,
-    is_plausible_release_year, norm_path_str, path_key, sanitize_filename, split_ext_pair,
-    split_media_ext, METADATA_EXT, SUB_EXT, VIDEO_EXT,
+    build_search_query_candidates, clean_file_group_query, clean_query_name,
+    dir_looks_like_single_movie, dir_looks_like_tv, has_explicit_tv_marker, has_tv_batch_hint,
+    is_media_filename, is_plausible_release_year, norm_path_str, path_key, sanitize_filename,
+    split_ext_pair, split_media_ext, METADATA_EXT, SUB_EXT, VIDEO_EXT,
 };
 pub use reconcile::{
     attach_episode_titles, attach_season_names, find_collision_map, find_item_collisions,

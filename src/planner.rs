@@ -1,8 +1,9 @@
 use crate::config::{MediaTypePref, ScanMode, TmdbIdTagMode};
 use crate::parser_rules::{
     attach_episode_titles, attach_season_names, build_plan_items_with_opts,
-    build_sequel_base_names, build_sequel_search_queries, clean_file_group_query,
-    clean_query_name, dir_looks_like_tv, find_item_collisions, infer_merged_folder_seasons,
+    build_search_query_candidates, build_sequel_base_names, build_sequel_search_queries,
+    clean_file_group_query, clean_query_name, dir_looks_like_single_movie, dir_looks_like_tv,
+    find_item_collisions, has_explicit_tv_marker, has_tv_batch_hint, infer_merged_folder_seasons,
     is_child_season_or_special_folder, is_extra_rel_with_custom, is_media_filename, path_key,
     reconcile_tv_episodes, score_sequel_candidate, sequel_title_precheck, validate_all_plans,
     BuildPlanOptions, FolderPlan, ItemKind, RenameItem,
@@ -57,8 +58,10 @@ pub struct ScanTarget {
     pub target_parent_dir: PathBuf,
     pub folder_name: String,
     pub query: String,
+    pub query_candidates: Vec<String>,
     pub year_hint: Option<String>,
     pub guessed_type: String,
+    pub strict_tv: bool,
 }
 
 pub fn should_reconcile_tv(items: &[RenameItem]) -> bool {
@@ -109,8 +112,14 @@ pub fn should_reconcile_tv(items: &[RenameItem]) -> bool {
 }
 
 pub fn resolve_dir_guessed_type(dir: &Path, guessed_type: String) -> String {
-    if guessed_type == "auto" && dir_looks_like_tv(dir) {
+    if guessed_type != "auto" {
+        return guessed_type;
+    }
+    let fname = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if dir_looks_like_tv(dir) || has_tv_batch_hint(fname) {
         "tv".to_string()
+    } else if dir_looks_like_single_movie(dir, fname) {
+        "movie".to_string()
     } else {
         guessed_type
     }
@@ -522,6 +531,34 @@ pub fn split_and_finalize_tv_plan(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_scan_target(
+    src_dir: PathBuf,
+    src_dirs: Vec<PathBuf>,
+    src_files: Vec<PathBuf>,
+    target_parent_dir: PathBuf,
+    folder_name: String,
+    raw_for_candidates: &str,
+    query: String,
+    year_hint: Option<String>,
+    guessed_type: String,
+    strict_tv: bool,
+) -> ScanTarget {
+    let query_candidates = build_search_query_candidates(raw_for_candidates, &query);
+    ScanTarget {
+        src_dir,
+        src_dirs,
+        src_files,
+        target_parent_dir,
+        folder_name,
+        query,
+        query_candidates,
+        year_hint,
+        guessed_type,
+        strict_tv,
+    }
+}
+
 pub fn collect_scan_targets(
     media_dir: &Path,
     mode: ScanMode,
@@ -539,17 +576,20 @@ pub fn collect_scan_targets(
                 .to_string();
             let (query, year_hint, raw_type) = clean_query_name(&fname);
             let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
+            let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
             let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            targets.push(ScanTarget {
-                src_dir: media_dir.to_path_buf(),
-                src_dirs: vec![media_dir.to_path_buf()],
-                src_files: Vec::new(),
-                target_parent_dir: parent_dir,
-                folder_name: fname,
+            targets.push(make_scan_target(
+                media_dir.to_path_buf(),
+                vec![media_dir.to_path_buf()],
+                Vec::new(),
+                parent_dir,
+                fname.clone(),
+                &fname,
                 query,
                 year_hint,
                 guessed_type,
-            });
+                strict_tv,
+            ));
         }
         ScanMode::Batch => {
             let mut dirs = Vec::new();
@@ -573,16 +613,19 @@ pub fn collect_scan_targets(
                 }
                 let (query, year_hint, raw_type) = clean_query_name(&fname);
                 let guessed_type = resolve_dir_guessed_type(&d, raw_type);
-                targets.push(ScanTarget {
-                    src_dir: d.clone(),
-                    src_dirs: vec![d],
-                    src_files: Vec::new(),
-                    target_parent_dir: media_dir.to_path_buf(),
-                    folder_name: fname,
+                let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+                targets.push(make_scan_target(
+                    d.clone(),
+                    vec![d],
+                    Vec::new(),
+                    media_dir.to_path_buf(),
+                    fname.clone(),
+                    &fname,
                     query,
                     year_hint,
                     guessed_type,
-                });
+                    strict_tv,
+                ));
             }
         }
         ScanMode::Auto => {
@@ -633,17 +676,20 @@ pub fn collect_scan_targets(
                     .to_string();
                 let (query, year_hint, raw_type) = clean_query_name(&fname);
                 let guessed_type = resolve_dir_guessed_type(media_dir, raw_type);
+                let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
                 let parent_dir = media_dir.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-                targets.push(ScanTarget {
-                    src_dir: media_dir.to_path_buf(),
-                    src_dirs: vec![media_dir.to_path_buf()],
-                    src_files: Vec::new(),
-                    target_parent_dir: parent_dir,
-                    folder_name: fname,
+                targets.push(make_scan_target(
+                    media_dir.to_path_buf(),
+                    vec![media_dir.to_path_buf()],
+                    Vec::new(),
+                    parent_dir,
+                    fname.clone(),
+                    &fname,
                     query,
                     year_hint,
                     guessed_type,
-                });
+                    strict_tv,
+                ));
             } else {
                 for d in &work_dirs {
                     let fname = d
@@ -653,16 +699,19 @@ pub fn collect_scan_targets(
                         .to_string();
                     let (query, year_hint, raw_type) = clean_query_name(&fname);
                     let guessed_type = resolve_dir_guessed_type(d, raw_type);
-                    targets.push(ScanTarget {
-                        src_dir: d.clone(),
-                        src_dirs: vec![d.clone()],
-                        src_files: Vec::new(),
-                        target_parent_dir: media_dir.to_path_buf(),
-                        folder_name: fname,
+                    let strict_tv = guessed_type == "tv" && has_explicit_tv_marker(&fname);
+                    targets.push(make_scan_target(
+                        d.clone(),
+                        vec![d.clone()],
+                        Vec::new(),
+                        media_dir.to_path_buf(),
+                        fname.clone(),
+                        &fname,
                         query,
                         year_hint,
                         guessed_type,
-                    });
+                        strict_tv,
+                    ));
                 }
                 let has_season_dirs = !season_dirs.is_empty();
                 if has_season_dirs {
@@ -677,48 +726,66 @@ pub fn collect_scan_targets(
                     } else {
                         raw_type
                     };
-                    targets.push(ScanTarget {
-                        src_dir: media_dir.to_path_buf(),
-                        src_dirs: season_dirs,
-                        src_files: Vec::new(),
-                        target_parent_dir: media_dir.to_path_buf(),
-                        folder_name: fname,
+                    targets.push(make_scan_target(
+                        media_dir.to_path_buf(),
+                        season_dirs,
+                        Vec::new(),
+                        media_dir.to_path_buf(),
+                        fname.clone(),
+                        &fname,
                         query,
                         year_hint,
                         guessed_type,
-                    });
+                        true,
+                    ));
                 }
                 if !loose_media.is_empty() {
-                    let mut loose_groups: BTreeMap<
-                        String,
-                        (String, Option<String>, String, Vec<PathBuf>),
-                    > = BTreeMap::new();
+                    struct LooseGroup {
+                        query: String,
+                        year: Option<String>,
+                        guessed_type: String,
+                        strict_tv: bool,
+                        rep_fn: String,
+                        files: Vec<PathBuf>,
+                    }
+                    let mut loose_groups: BTreeMap<String, LooseGroup> = BTreeMap::new();
                     for fp in loose_media {
                         let fn_s = fp.file_name().and_then(|s| s.to_str()).unwrap_or("");
                         let (q, yr, g) = clean_file_group_query(fn_s);
+                        let is_strict = g == "tv" && has_explicit_tv_marker(fn_s);
                         let gk = format!("{}|{}", q.to_lowercase(), yr.as_deref().unwrap_or(""));
-                        let entry = loose_groups
-                            .entry(gk)
-                            .or_insert_with(|| (q.clone(), yr.clone(), g.clone(), Vec::new()));
-                        if entry.2 == "auto" && g != "auto" {
-                            entry.2 = g;
+                        let entry = loose_groups.entry(gk).or_insert_with(|| LooseGroup {
+                            query: q,
+                            year: yr,
+                            guessed_type: g.clone(),
+                            strict_tv: is_strict,
+                            rep_fn: fn_s.to_string(),
+                            files: Vec::new(),
+                        });
+                        if entry.guessed_type == "auto" && g != "auto" {
+                            entry.guessed_type = g;
                         }
-                        entry.3.push(fp);
+                        if is_strict {
+                            entry.strict_tv = true;
+                        }
+                        entry.files.push(fp);
                     }
                     if work_dirs.is_empty() && !has_season_dirs && loose_groups.len() == 1 {
                         auto_single_loose_candidate = true;
                     }
-                    for (_k, (q, yr, g, files)) in loose_groups {
-                        targets.push(ScanTarget {
-                            src_dir: media_dir.to_path_buf(),
-                            src_dirs: Vec::new(),
-                            src_files: files,
-                            target_parent_dir: media_dir.to_path_buf(),
-                            folder_name: q.clone(),
-                            query: q,
-                            year_hint: yr,
-                            guessed_type: g,
-                        });
+                    for (_k, lg) in loose_groups {
+                        targets.push(make_scan_target(
+                            media_dir.to_path_buf(),
+                            Vec::new(),
+                            lg.files,
+                            media_dir.to_path_buf(),
+                            lg.query.clone(),
+                            &lg.rep_fn,
+                            lg.query,
+                            lg.year,
+                            lg.guessed_type,
+                            lg.strict_tv,
+                        ));
                     }
                 }
             }
@@ -931,16 +998,46 @@ where
         };
 
         let search_res = (|| -> Result<Vec<TMDBMatch>, String> {
-            let mut m = client.search(&tgt.query, qtype, tgt.year_hint.as_deref())?;
-            if m.is_empty() && tgt.year_hint.is_some() {
-                m = client.search(&tgt.query, qtype, None)?;
+            let strict_tv =
+                mtype_pref == MediaTypePref::Tv || (mtype_pref == MediaTypePref::Auto && tgt.strict_tv);
+            let cands: &[String] = if tgt.query_candidates.is_empty() {
+                std::slice::from_ref(&tgt.query)
+            } else {
+                &tgt.query_candidates
+            };
+
+            // Pass 1: try all query candidates with preferred type and year_hint
+            for cq in cands {
+                let mut m = client.search(cq, qtype, tgt.year_hint.as_deref())?;
                 sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
+                if !m.is_empty() {
+                    return Ok(m);
+                }
             }
-            if m.is_empty() && qtype != "auto" {
-                m = client.search(&tgt.query, "auto", tgt.year_hint.as_deref())?;
-                sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
+            // Pass 2: if year_hint was set and Pass 1 missed, retry all candidates without year restriction
+            if tgt.year_hint.is_some() {
+                for cq in cands {
+                    let mut m = client.search(cq, qtype, None)?;
+                    sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
+                    if !m.is_empty() {
+                        return Ok(m);
+                    }
+                }
             }
-            Ok(m)
+            // Pass 3: fall back to "auto" (multi) only when not locked to strict TV
+            if qtype != "auto" && !strict_tv {
+                for cq in cands {
+                    let mut m = client.search(cq, "auto", tgt.year_hint.as_deref())?;
+                    if m.is_empty() && tgt.year_hint.is_some() {
+                        m = client.search(cq, "auto", None)?;
+                    }
+                    sort_matches_by_year_hint(&mut m, tgt.year_hint.as_deref());
+                    if !m.is_empty() {
+                        return Ok(m);
+                    }
+                }
+            }
+            Ok(Vec::new())
         })();
 
         match search_res {

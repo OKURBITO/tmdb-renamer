@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "tmdb_renamer"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "eframe",
  "egui_extras",
