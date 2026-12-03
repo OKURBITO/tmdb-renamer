@@ -502,7 +502,7 @@ fn clean_query_name_inner(
     let orig_lower = orig.to_lowercase();
     let re_movie = RE_MOVIE_WORD
         .get_or_init(|| Regex::new(r"(?i)(?:^|[^A-Za-z])movie(?:[^A-Za-z]|$)").unwrap());
-    let is_tv_bundle = has_tv_batch_hint(orig);
+    let is_tv_bundle = has_tv_batch_hint(orig) || orig.contains(" + ");
     let guessed = if !is_tv_bundle
         && (orig.contains("剧场版")
             || orig.contains("电影版")
@@ -583,7 +583,10 @@ fn clean_query_name_inner(
     });
     let re_pcour = RE_PAREN_COUR
         .get_or_init(|| Regex::new(r"(?i)[\(\[（](?:Cour|Part)\s*\d+[\)\]）]").unwrap());
+    static RE_LEAD_CJK_INDEX: OnceLock<Regex> = OnceLock::new();
     let re_lidx = RE_LEAD_INDEX.get_or_init(|| Regex::new(r"^\d{1,2}\.\s+").unwrap());
+    let re_lidx_cjk = RE_LEAD_CJK_INDEX
+        .get_or_init(|| Regex::new(r"^\d{1,2}[.、]\s*([\p{Han}])").unwrap());
 
     let mut s = re_banner.replace_all(orig, " ").to_string();
     s = re_btech_sq.replace_all(&s, " ").to_string();
@@ -593,6 +596,7 @@ fn clean_query_name_inner(
     s = re_pcour.replace_all(&s, " ").to_string();
     s = unwrap_or_strip_leading_groups(&s);
     s = re_lidx.replace(&s, "").to_string();
+    s = re_lidx_cjk.replace(&s, "$1").to_string();
     s = re_byr
         .replace_all(&s, |caps: &regex::Captures<'_>| {
             let valid_release_yr = caps
@@ -660,11 +664,11 @@ fn clean_query_name_inner(
             r"REPACK|PROPER|REMASTERED|EXTENDED|UNRATED|THEATRICAL|DIRECTORS?[\s.]?CUT|CRITERION|CC|",
             r"Black\s+and\s+Chrome\s+Edition|",
             r"Episodes?\s+\d+(?:\s*[-~]\s*\d+)?|Ep\.?\s*\d+\s*[-~]\s*\d+|",
-            r"Complete|Batch|Fin|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?|and\s+CMs)\b|",
+            r"Complete|Batch|Fin|Mini[\s-]?Series|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?|and\s+CMs)\b|",
             r"HD(?:国语|粤语|中字|高清)|",
-            r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|杜比音效|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
-            r"(?:国语|国英|国粤|韩语|日语|中英|中文字幕|内封).*$|",
-            r"全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*[集期话]|全集",
+            r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|杜比音效|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|台版(?:未删减)?|未删减(?:版)?|迷你剧|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
+            r"(?:国语|粤语|国英|国粤|韩语|日语|中英|中文字幕|内封).*$|",
+            r"全?\s*\d+\s*[集回期话](?:完整)?|更至\s*\d+\s*集|更新至\s*第?\d+\s*[集期话]|全集",
             r").*$"
         ))
         .unwrap()
@@ -673,6 +677,7 @@ fn clean_query_name_inner(
         Regex::new(concat!(
             r"(?i)([\p{Han}])(?:",
             r"第[一二三四五六七八九十\d]+[季期部]|",
+            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季部](?:合集)?|",
             r"系列(?:[一二三四五六七八九十两\d]+部)?(?:合集)?|两部合集|(?:[一二三四五六七八九十两\d]+部)合集|完结季|最终季|年番\d*|",
             r"4K(?:HQ|HDR|DV|UHD|[0-9]*FPS)?|2160p|1080p|720p|480p|UHD|IMAX|BD|HDR|HD(?:国语|粤语|中字|高清|修复版?)|",
             r"杜比视界|臻彩(?:MAX)?|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|纯净版|高清修复|全\s*\d+\s*[集回期话]|全集",
@@ -819,6 +824,29 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
         }
     }
 
+    // 1c. If raw_name has a bracketed release year with trailing noise/cast (e.g. "潜伏（2009）孙红雷 全30集"),
+    // add the cleaned prefix before the year bracket as a high-priority candidate.
+    static RE_YEAR_SPLIT: OnceLock<Regex> = OnceLock::new();
+    let re_yr_split = RE_YEAR_SPLIT
+        .get_or_init(|| Regex::new(r"[\(\[（【]((?:19|20)\d{2})[\)\]）】]").unwrap());
+    if let Some(m) = re_yr_split.captures(&raw_pre) {
+        let valid_yr = m
+            .get(1)
+            .and_then(|g| g.as_str().parse::<i32>().ok())
+            .map(is_plausible_release_year)
+            .unwrap_or(false);
+        if valid_yr {
+            let full = m.get(0).unwrap();
+            let before_yr = raw_pre[..full.start()].trim();
+            if before_yr.chars().count() >= 2 {
+                let (before_q, _, _) = clean_query_name_inner(before_yr, false);
+                if before_q.chars().count() >= 2 && !before_q.eq_ignore_ascii_case(p_trimmed) {
+                    push_unique_cand(&mut cands, &before_q);
+                }
+            }
+        }
+    }
+
     // 2. Strip trailing parenthesized alt titles e.g. "Kore wa Zombie Desuka (Is this a Zombie)"
     let re_strip_p = RE_STRIP_PARENS.get_or_init(|| Regex::new(r"\s*[\(（][^\)）]+[\)）]\s*").unwrap());
     let without_p = re_strip_p.replace_all(p_trimmed, " ");
@@ -840,6 +868,12 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
                 .join(" ")
                 .replace(" - ", " ");
             push_unique_cand(&mut cands, &norm);
+        }
+        if let Some((lhs, _)) = b.split_once(" + ") {
+            let lt = lhs.trim();
+            if lt.chars().count() >= 2 {
+                push_unique_cand(&mut cands, lt);
+            }
         }
         if let Some((_, rhs)) = b.split_once(" - ") {
             if rhs.trim().chars().count() >= 4 {

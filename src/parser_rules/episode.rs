@@ -322,6 +322,10 @@ pub fn detect_season(rel_parts: &[String], fname: &str, root_folder_name: &str) 
         return 0;
     }
 
+    if let Some(s) = detect_season_in_text(&stem) {
+        return s;
+    }
+
     1
 }
 
@@ -491,6 +495,35 @@ pub fn extract_episode_range(fname: &str) -> (Option<String>, Option<i32>) {
     if let Some(c) = re_tr.captures(&stem) {
         if is_plausible_ep(&c[1]) {
             return (Some(c[1].to_string()), None);
+        }
+    }
+
+    static RE_BEFORE_TECH: OnceLock<Regex> = OnceLock::new();
+    let re_btech = RE_BEFORE_TECH.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[\s._-])(\d{2,4}(?:\.5)?)(?:v\d+)?[\s._-]+(?:2160p|1080p|720p|480p|4K|WEB-?DL|WEBRip|BDRip|BluRay|HDTV|x264|x265|H\.?264|H\.?265|HEVC)(?:[^A-Za-z0-9]|$)",
+        )
+        .unwrap()
+    });
+    for c in re_btech.captures_iter(&stem) {
+        let Some(m) = c.get(1) else {
+            continue;
+        };
+        let val = m.as_str();
+        // Skip codec digits in `H.264` / `H.265` (e.g. `Movie.H.264.1080p.mkv`).
+        if val == "264" || val == "265" {
+            let prefix = stem[..m.start()].trim_end_matches(['.', '_', '-', ' ']);
+            let preceded_by_h = prefix.ends_with(['h', 'H'])
+                && prefix[..prefix.len() - 1]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            if preceded_by_h {
+                continue;
+            }
+        }
+        if is_plausible_ep(val) {
+            return (Some(val.to_string()), None);
         }
     }
 

@@ -2180,3 +2180,68 @@ fn test_updater_semver_release_parse_swap_and_cli() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn test_v312_tv_benchmark_rules_and_episode_extraction() {
+    use crate::config::MediaTypePref;
+
+    // 1. Bracket-year prefix candidate strips trailing cast/edition suffixes
+    let (q1, yr1, _) = clean_query_name("潜伏（2009）孙红雷 1080P全30集");
+    let c1 = build_search_query_candidates("潜伏（2009）孙红雷 1080P全30集", &q1);
+    assert_eq!(yr1.as_deref(), Some("2009"));
+    assert!(c1.iter().any(|c| c == "潜伏"), "cands={:?}", c1);
+
+    let (q2, _, _) = clean_query_name("初恋 First Love（2022）满岛光 4K杜比视界 全9集");
+    let c2 = build_search_query_candidates("初恋 First Love（2022）满岛光 4K杜比视界 全9集", &q2);
+    assert!(c2.iter().any(|c| c == "初恋 First Love"), "cands={:?}", c2);
+
+    // 2. CJK-attached season/part range & 2-digit index prefix before Hanzi
+    assert_eq!(clean_query_name("庆余年1-2季 全82集 4K臻彩杜比视界").0, "庆余年");
+    assert_eq!(clean_query_name("使徒行者1-3部合集 粤语中字 1080P").0, "使徒行者");
+    assert_eq!(clean_query_name("01.狂飙（2023）4K未删减版 全39集").0, "狂飙");
+    let (q_3b, _, _) = clean_query_name("02、三体（2023）国产剧版 4K杜比视界 全30集");
+    let c_3b = build_search_query_candidates("02、三体（2023）国产剧版 4K杜比视界 全30集", &q_3b);
+    assert!(c_3b.iter().any(|c| c == "三体"), "cands={:?}", c_3b);
+    // Ensure numeric-titled series are never corrupted
+    assert_eq!(clean_query_name("24.S01-S08.1080p.BluRay.x265-RARBG").0, "24");
+    assert_eq!(clean_query_name("1883.S01.1080p.BluRay.REMUX").0, "1883");
+
+    // 3. Miniseries, standalone ep count, and "+" bundle split/type guard
+    assert_eq!(
+        clean_query_name("Chernobyl.2019.Mini-Series.2160p.UHD.BluRay").0,
+        "Chernobyl"
+    );
+    assert_eq!(
+        clean_query_name("Band.of.Brothers.2001.Miniseries.1080p.BluRay").0,
+        "Band of Brothers"
+    );
+    assert_eq!(clean_query_name("甄嬛传 76集完整未删减版 1080P高码").0, "甄嬛传");
+    let (q_cl, _, _) = clean_query_name("[CASO&VCB-Studio] Clannad + Clannad After Story [Ma10p_1080p]");
+    let c_cl = build_search_query_candidates(
+        "[CASO&VCB-Studio] Clannad + Clannad After Story [Ma10p_1080p]",
+        &q_cl,
+    );
+    assert!(c_cl.iter().any(|c| c == "Clannad"), "cands={:?}", c_cl);
+    let (_, _, g_kon) = clean_query_name("[U2-Rip] 轻音少女 / K-ON! + K-ON!! + Movie (BDMV 1080p)");
+    assert_ne!(g_kon, MediaTypePref::Movie);
+
+    // 4. Episode filename season fallback & bare ep before tech tag
+    assert_eq!(
+        detect_season(
+            &["庆余年".to_string(), "庆余年.第二季.第12集.2160p.mp4".to_string()],
+            "庆余年.第二季.第12集.2160p.mp4",
+            "庆余年",
+        ),
+        2
+    );
+    assert_eq!(extract_episode("武林外传.80.1080p.mkv").as_deref(), Some("80"));
+    assert_eq!(extract_episode("Show.12.5.1080p.mkv").as_deref(), Some("12.5"));
+    assert_eq!(extract_episode("Show.H.264.08.1080p.mkv").as_deref(), Some("08"));
+    assert_eq!(extract_episode("Movie.2023.1080p.mkv"), None);
+    assert_eq!(extract_episode("Movie.H.264.1080p.mkv"), None);
+    assert_eq!(extract_episode("Movie.H.265.2160p.mkv"), None);
+    assert_eq!(extract_episode("Movie.DD.5.1.1080p.mkv"), None);
+    assert_eq!(extract_episode("Deadpool.2.1080p.BluRay.mkv"), None);
+    assert_eq!(extract_episode("Dune.Part.2.2160p.WEB-DL.mkv"), None);
+}
