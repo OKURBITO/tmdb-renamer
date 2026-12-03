@@ -304,7 +304,7 @@ pub fn has_tv_batch_hint(text: &str) -> bool {
     static RE_TV_HINT: OnceLock<Regex> = OnceLock::new();
     let re = RE_TV_HINT.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*集|全集|全[一二三四五六七八九十\d]+[季部]|第?[一二三四五六七八九十\d]+\s*[-~+、]\s*[一二三四五六七八九十\d]+\s*[季部]|第[一二三四五六七八九十\d]+[季部]|S\d{1,2}\s*\+\s*S\d{1,2}|TV\s*\+|(?:^|[\s._\-\[\(])(?:EP?\d{1,4}(?:[-~]EP?\d{1,4})?|S\d{1,2}(?:[-~]S?\d{1,2})?)(?:$|[\s._\-\]\)]))",
+            r"(?i)(?:全\s*\d+\s*[集回期话]|更至\s*\d+\s*集|更新至\s*第?\d+\s*集|全集|全[一二三四五六七八九十\d]+(?:季|部(?:$|[^曲：:]))|第?[一二三四五六七八九十\d]+\s*[-~+、]\s*[一二三四五六七八九十\d]+(?:季|部(?:$|[^曲：:]))|第[一二三四五六七八九十\d]+(?:季|部(?:$|[^曲：:]))|S\d{1,2}\s*\+\s*S\d{1,2}|TV\s*\+|(?:^|[\s._\-\[\(])(?:EP?\d{1,4}(?:[-~]EP?\d{1,4})?|S\d{1,2}(?:[-~]S?\d{1,2})?)(?:$|[\s._\-\]\)]))",
         )
         .unwrap()
     });
@@ -551,12 +551,12 @@ fn clean_query_name_inner(
     let tech_inner = concat!(
         r"(?:",
         r"1080p?|2160p?|720p?|480p?|HD1080|HD720|4K|1920[xX]1080|3840[xX]2160|1280[xX]720|BDRip|BDMV|BluRay|Blu-?Ray|WEB-?DL|WEBRip|HDTV|",
-        r"HEVC|x\.?265|x\.?264|H\.?265|H\.?264|AV1|AVC|FLAC|Opus|AAC|DTS|DDP\d?|DD-?AC3|AC3|CRF\d+|",
+        r"HEVC|x\.?265|x\.?264|H\.?265|H\.?264|AV1|AVC|FLAC|Opus|AAC|DTS|DDP(?:\d|[\s._-]*[257]\.\d)?|DD[\s._-]*[257]\.\d|DD-?AC3|AC3|CRF\d+|",
         r"字幕|全?\d+[集回期话]全?|附全系列|简日双语|简繁日?内封|简繁外挂|简繁内嵌|简繁|简体内嵌|繁体内嵌|内封|招募|Ma10p|Hi10p|(?:10|8)-?bit|\d{2,3}fps|\d{2,3}帧|",
         r"夸克网盘|阿里云盘|百度网盘|UC网盘|最新热播|高码|修复版|纯净版|杜比视界|臻彩|环绕声|次世代|音轨|更多资源|防失联|公众号|\d{1,2}月新番|",
         r"tmdbid\s*=|tmdb\s*-|",
         r"\bCHS\b|\bCHT\b|\bJPSC\b|\bJPTC\b|\bCHSJP\b|\bCHTJP\b|\bSC\b|\bTC\b|\bJAP\b|\bJPN\b|\bENG\b|\bBIG5\b|\bGB(?:_MP4)?\b|\bBaha\b|\bAMZN\b|\bDSNP\b|\bABEMA\b|\bWETV\b|\bDisney\+|\bMP4\b|\bMKV\b|\bBatch\b|\bFin\b|\bReseed\b|\bYTS(?:\.MX)?\b|",
-        r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|VOSTFR|SUBFRENCH",
+        r"Dual[- ]?Audio|Multi[- ]?Subs?|Eng[- ]?Subs?|Complete(?:\s+(?:Movie\s+)?Series)?|(?:Mini|Limited)[- ]?Series|VOSTFR|SUBFRENCH",
         r")"
     );
     static RE_BRACKET_EXACT: OnceLock<Regex> = OnceLock::new();
@@ -641,7 +641,7 @@ fn clean_query_name_inner(
             r"S\d{1,2}(?:[-~]S?\d{1,2})?(?:E\d{1,4})?|",
             r"(?:EP|Episode)\.?\s*\d{1,4}(?:\s*[-~]\s*(?:EP?)?\d{1,4})?|E\d{1,4}(?:\s*[-~]\s*E?\d{1,4})?|",
             r"Season\s*\d{1,2}(?:\b|[^0-9A-Za-z]|$)|\d{1,2}(?:st|nd|rd|th)\s+Season\b|",
-            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?[季期部]|",
+            r"第[一二三四五六七八九十\d]+(?:[-~+、\s]*(?:第?[一二三四五六七八九十\d]+))?(?:[季期]|部(?:$|[^曲：:]))|",
             r"第[〇零一二三四五六七八九十百\d]+[集话話回]|",
             r"完结季|最终季|年番\d*|",
             r"\d{1,2}\s*[-~]\s*\d{1,2}\s*(?:[季部]|合集)|",
@@ -659,12 +659,12 @@ fn clean_query_name_inner(
             r"(?:2160p|1080p|720p|480p|HD1080|HD720|HD480|4K(?:HQ|HDR|DV|UHD|[0-9]*FPS)?|UHD|IMAX)(?:[^A-Za-z0-9]|$)|",
             r"(?:BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WEBRip|HDRip|DVDRip|Remux|BD|",
             r"HEVC|x265|x264|H265|H264|AV1|AVC|(?:10|8)-?bit|Ma10p|Hi10p|HDR|HDR10|DV|DoVi|",
-            r"FLAC|Opus[\s._-]*\d+(?:\.\d)?|AAC|DTS|DTS-HD|TrueHD|AC3|DDP\d?|LPCM|CRF\d+|TVA|\d{2,3}fps|",
+            r"FLAC|Opus[\s._-]*\d+(?:\.\d)?|AAC|DTS|DTS-HD|TrueHD|AC3|(?:DDP(?:\d|[\s._-]*[257]\.\d)?|DD\+?(?:[\s._-]*[257]\.\d|\d))|Atmos|LPCM|CRF\d+|TVA|\d{2,3}fps|",
             r"KOREAN|JAPANESE|GERMAN|FRENCH|SPANISH|ITALIAN|CANTONESE|MANDARIN|CHINESE|MULTi|",
             r"REPACK|PROPER|REMASTERED|EXTENDED|UNRATED|THEATRICAL|DIRECTORS?[\s.]?CUT|CRITERION|CC|",
             r"Black\s+and\s+Chrome\s+Edition|",
             r"Episodes?\s+\d+(?:\s*[-~]\s*\d+)?|Ep\.?\s*\d+\s*[-~]\s*\d+|",
-            r"Complete|Batch|Fin|Mini[\s-]?Series|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?|and\s+CMs)\b|",
+            r"Complete|Batch|Fin|(?:Mini|Limited)[\s-]?Series|Reseed|V2|VOSTFR|SUBFRENCH|Dual[\s-]?Audio|Multi[\s-]?Subs?|Eng[\s-]?Subs?|and\s+CMs)\b|",
             r"HD(?:国语|粤语|中字|高清)|",
             r"\d{2,3}帧|臻彩(?:MAX)?|杜比视界|杜比音效|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|台版(?:未删减)?|未删减(?:版)?|迷你剧|高清修复|纯净版|央视(?:超清|纯净版)|腾讯纯净版|",
             r"(?:国语|粤语|国英|国粤|韩语|日语|中英|中文字幕|内封).*$|",
@@ -676,8 +676,8 @@ fn clean_query_name_inner(
     let re_cjk_cut = RE_CJK_ATTACH_CUT.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)([\p{Han}])(?:",
-            r"第[一二三四五六七八九十\d]+[季期部]|",
-            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*[季部](?:合集)?|",
+            r"第[一二三四五六七八九十\d]+(?:[季期]|部(?:$|[^曲：:]))|",
+            r"\d{1,2}\s*[-~]\s*\d{1,2}\s*(?:季(?:合集)?|部(?:曲|合集)?)|",
             r"系列(?:[一二三四五六七八九十两\d]+部)?(?:合集)?|两部合集|(?:[一二三四五六七八九十两\d]+部)合集|完结季|最终季|年番\d*|",
             r"4K(?:HQ|HDR|DV|UHD|[0-9]*FPS)?|2160p|1080p|720p|480p|UHD|IMAX|BD|HDR|HD(?:国语|粤语|中字|高清|修复版?)|",
             r"杜比视界|臻彩(?:MAX)?|高码(?:率|版)?|蓝光(?:原盘|修复|未删减版?)?|修复版|未删减版|纯净版|高清修复|全\s*\d+\s*[集回期话]|全集",
@@ -825,10 +825,12 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
     }
 
     // 1c. If raw_name has a bracketed release year with trailing noise/cast (e.g. "潜伏（2009）孙红雷 全30集"),
-    // add the cleaned prefix before the year bracket as a high-priority candidate.
+    // or a delimited plain release year followed by uncommon edition tags (e.g. "Deadpool.2.2018.SUPER.DUPER.CUT.2160p"),
+    // add the cleaned prefix before the year as a fallback candidate.
     static RE_YEAR_SPLIT: OnceLock<Regex> = OnceLock::new();
     let re_yr_split = RE_YEAR_SPLIT
         .get_or_init(|| Regex::new(r"[\(\[（【]((?:19|20)\d{2})[\)\]）】]").unwrap());
+    let mut added_yr_prefix = false;
     if let Some(m) = re_yr_split.captures(&raw_pre) {
         let valid_yr = m
             .get(1)
@@ -840,6 +842,43 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
             let before_yr = raw_pre[..full.start()].trim();
             if before_yr.chars().count() >= 2 {
                 let (before_q, _, _) = clean_query_name_inner(before_yr, false);
+                if before_q.chars().count() >= 2 && !before_q.eq_ignore_ascii_case(p_trimmed) {
+                    push_unique_cand(&mut cands, &before_q);
+                    added_yr_prefix = true;
+                }
+            }
+        }
+    }
+    if !added_yr_prefix {
+        static RE_PLAIN_YR_SPLIT: OnceLock<Regex> = OnceLock::new();
+        let re_pyr = RE_PLAIN_YR_SPLIT
+            .get_or_init(|| Regex::new(r"[\s._-]((?:19|20)\d{2})(?:[\s._-]|$)").unwrap());
+        let mut last_valid_yr: Option<(usize, String)> = None;
+        let mut pyr_pos = 0usize;
+        while pyr_pos < raw_pre.len() {
+            let Some(caps) = re_pyr.captures_at(&raw_pre, pyr_pos) else {
+                break;
+            };
+            let Some(m) = caps.get(1) else {
+                break;
+            };
+            let full = caps.get(0).unwrap();
+            if m.as_str()
+                .parse::<i32>()
+                .map(is_plausible_release_year)
+                .unwrap_or(false)
+            {
+                last_valid_yr = Some((full.start(), m.as_str().to_string()));
+            }
+            pyr_pos = m.end();
+        }
+        if let Some((yr_start, yr_str)) = last_valid_yr {
+            let before_yr = raw_pre[..yr_start].trim();
+            if before_yr.chars().count() >= 2 {
+                // Attach the matched release year in brackets so clean_query_name_inner knows the real year
+                // and won't strip a year that belongs to the title itself (e.g. "Wonder Woman 1984").
+                let synthetic = format!("{} ({})", before_yr, yr_str);
+                let (before_q, _, _) = clean_query_name_inner(&synthetic, false);
                 if before_q.chars().count() >= 2 && !before_q.eq_ignore_ascii_case(p_trimmed) {
                     push_unique_cand(&mut cands, &before_q);
                 }

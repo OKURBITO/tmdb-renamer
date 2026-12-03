@@ -2244,4 +2244,47 @@ fn test_v312_tv_benchmark_rules_and_episode_extraction() {
     assert_eq!(extract_episode("Movie.DD.5.1.1080p.mkv"), None);
     assert_eq!(extract_episode("Deadpool.2.1080p.BluRay.mkv"), None);
     assert_eq!(extract_episode("Dune.Part.2.2160p.WEB-DL.mkv"), None);
+
+    // 5. v3.1.3 benchmark blind-set gap fixes
+    // 5a. Limited Series truncation
+    let (q_br, yr_br, _) = clean_query_name("Baby.Reindeer.2024.Limited.Series.1080p.NF.WEB-DL.mkv");
+    assert_eq!(q_br, "Baby Reindeer");
+    assert_eq!(yr_br.as_deref(), Some("2024"));
+    let (q_rp, yr_rp, _) = clean_query_name("Ripley.2024.Limited.Series.2160p.WEB-DL");
+    assert_eq!(q_rp, "Ripley");
+    assert_eq!(yr_rp.as_deref(), Some("2024"));
+
+    // 5b. Dotted Dolby DD 5.1 & plain-year fallback prefix for custom cut editions
+    let (q_inc, yr_inc, _) = clean_query_name("Inception.2010.DD.5.1.1080p.BluRay.x264");
+    assert_eq!(q_inc, "Inception");
+    assert_eq!(yr_inc.as_deref(), Some("2010"));
+    let (q_dp2, yr_dp2, _) = clean_query_name("Deadpool.2.2018.SUPER.DUPER.CUT.2160p.UHD.BluRay");
+    assert_eq!(yr_dp2.as_deref(), Some("2018"));
+    let c_dp2 = build_search_query_candidates(
+        "Deadpool.2.2018.SUPER.DUPER.CUT.2160p.UHD.BluRay",
+        &q_dp2,
+    );
+    assert!(c_dp2.iter().any(|c| c == "Deadpool 2"), "cands={:?}", c_dp2);
+    let (q_ww, yr_ww, _) = clean_query_name("Wonder.Woman.1984.2020.OPEN.MATTE.2160p.WEB-DL");
+    assert_eq!(yr_ww.as_deref(), Some("2020"));
+    let c_ww = build_search_query_candidates(
+        "Wonder.Woman.1984.2020.OPEN.MATTE.2160p.WEB-DL",
+        &q_ww,
+    );
+    assert!(
+        c_ww.iter().any(|c| c == "Wonder Woman 1984"),
+        "cands={:?}",
+        c_ww
+    );
+
+    // 5c. "第X部：副标题" and "1-3部曲" must NOT be misclassified as TV batches
+    assert!(!has_tv_batch_hint("封神第一部：朝歌风云（2023）"));
+    let (q_fs, yr_fs, g_fs) = clean_query_name("封神第一部：朝歌风云（2023）");
+    assert_eq!(q_fs, "封神第一部：朝歌风云");
+    assert_eq!(yr_fs.as_deref(), Some("2023"));
+    assert_ne!(g_fs, MediaTypePref::Tv);
+    assert!(!has_tv_batch_hint("无间道1-3部曲"));
+    let (q_ia, _, g_ia) = clean_query_name("无间道1-3部曲");
+    assert_eq!(q_ia, "无间道");
+    assert_ne!(g_ia, MediaTypePref::Tv);
 }
