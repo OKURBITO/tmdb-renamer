@@ -2288,3 +2288,192 @@ fn test_v312_tv_benchmark_rules_and_episode_extraction() {
     assert_eq!(q_ia, "无间道");
     assert_ne!(g_ia, MediaTypePref::Tv);
 }
+
+#[test]
+fn test_canonical_seasons_episode_group_promotion_preserves_separated_seasons() {
+    use crate::tmdb_client::{
+        apply_canonical_episode_group_to_meta, parse_episode_group_payload,
+        parse_episode_group_summaries_json, pick_canonical_seasons_group, SeasonMeta, TvMeta,
+    };
+
+    let summaries_json = serde_json::json!([
+        { "id": "eg_story", "name": "Story Arcs", "type": 5, "episode_count": 59, "group_count": 7 },
+        { "id": "eg_it", "name": "Italian Parts", "type": 4, "episode_count": 59, "group_count": 3 },
+        { "id": "eg_seasons_main", "name": "Seasons", "type": 6, "episode_count": 64, "group_count": 4 },
+        { "id": "eg_seasons_dup", "name": "Seasons", "type": 6, "episode_count": 69, "group_count": 4 }
+    ]);
+    let summaries = parse_episode_group_summaries_json(summaries_json.as_array().unwrap());
+    let picked = pick_canonical_seasons_group(&summaries, 1).unwrap();
+    assert_eq!(picked.id, "eg_seasons_main");
+    // Multi-season native TMDB shows must keep native seasons[] untouched
+    assert!(pick_canonical_seasons_group(&summaries, 2).is_none());
+
+    // Build mock Episode Group payload matching TMDB 95479 (Specials + S1 24 + S2 23)
+    let s1_eps: Vec<serde_json::Value> = (1..=24)
+        .map(|i| {
+            serde_json::json!({
+                "order": i,
+                "season_number": 1,
+                "episode_number": i,
+                "name": format!("第一季第{}集", i),
+                "air_date": if i == 1 { "2020-10-03" } else { "2020-11-01" }
+            })
+        })
+        .collect();
+    let s2_eps: Vec<serde_json::Value> = (1..=23)
+        .map(|i| {
+            serde_json::json!({
+                "order": i,
+                "season_number": 1,
+                "episode_number": 24 + i,
+                "name": format!("怀玉玉折第{}集", i),
+                "air_date": if i == 1 { "2023-07-06" } else { "2023-08-01" }
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "groups": [
+            {
+                "name": "Specials",
+                "order": 0,
+                "episodes": [
+                    { "order": 1, "season_number": 0, "episode_number": 1, "name": "特别篇1", "air_date": "2021-01-01" }
+                ]
+            },
+            { "name": "Season 1", "order": 1, "episodes": s1_eps },
+            { "name": "Season 2 -Arise from the Shadow-", "order": 2, "episodes": s2_eps }
+        ]
+    });
+
+    let (g_names, entries) = parse_episode_group_payload(&payload);
+    let mut meta = TvMeta {
+        title: "咒术回战".into(),
+        original_title: "呪術廻戦".into(),
+        year: "2020".into(),
+        seasons: HashMap::from([(1, "第 1 季".into())]),
+        season_details: HashMap::from([(
+            1,
+            SeasonMeta {
+                season_number: 1,
+                name: "第 1 季".into(),
+                year: "2020".into(),
+                episode_count: 59,
+            },
+        )]),
+    };
+
+    let grouped = apply_canonical_episode_group_to_meta(&mut meta, &g_names, &entries).unwrap();
+    assert_eq!(grouped.get(&1).map(|v| v.len()), Some(24));
+    assert_eq!(grouped.get(&2).map(|v| v.len()), Some(23));
+    assert_eq!(meta.season_details.get(&1).map(|d| d.year.as_str()), Some("2020"));
+    assert_eq!(meta.season_details.get(&2).map(|d| d.year.as_str()), Some("2023"));
+    assert_eq!(meta.season_details.get(&2).map(|d| d.episode_count), Some(23));
+
+    // Reconciling local Season 01 (1..24) + Season 02 (1..23) keeps both seasons separated!
+    let mut items = Vec::new();
+    for i in 1..=24 {
+        items.push(RenameItem {
+            src: PathBuf::from(format!("s1/{:02}.mkv", i)),
+            dst: PathBuf::from(format!("/tmp/咒术回战 (2020)/Season 01/咒术回战 S01E{:02}.mkv", i)),
+            kind: ItemKind::Main,
+        });
+    }
+    for i in 1..=23 {
+        items.push(RenameItem {
+            src: PathBuf::from(format!("s2/{:02}.mkv", i)),
+            dst: PathBuf::from(format!("/tmp/咒术回战 (2020)/Season 02/咒术回战 S02E{:02}.mkv", i)),
+            kind: ItemKind::Main,
+        });
+    }
+
+    let r_ctx = ReconcileContext {
+        query: "咒术回战",
+        folder_name: "咒术回战 (2020)",
+        year_hint: Some("2020"),
+        tv_meta: Some(&meta),
+    };
+    let (rec, cols, warn) = reconcile_tv_episodes_with_ctx(
+        items,
+        |_| Ok(meta.seasons.clone()),
+        |_, s| {
+            Ok(grouped
+                .get(&s)
+                .map(|eps| eps.iter().map(|e| (e.episode_number, e.name.clone())).collect())
+                .unwrap_or_default())
+        },
+        95479,
+        &r_ctx,
+    );
+    assert!(cols.is_empty() && warn.is_none());
+    let paths: Vec<String> = rec
+        .iter()
+        .map(|x| x.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 01/咒术回战 S01E24.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/咒术回战 S02E01.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/咒术回战 S02E23.mkv")), "{:?}", paths);
+    assert!(!paths.iter().any(|p| p.contains("S01E25")));
+}
+
+#[test]
+fn test_ordinal_season_dash_ep_bilingual_cjk_and_standalone_s02_cumulative_offset() {
+    // 1. "2nd Season - 12" must detect Season 2 (not Season 12 from "Season - 12")
+    assert_eq!(
+        detect_season_in_text("[LoliHouse] Mashle 2nd Season - 12 [WebRip 1080p]"),
+        Some(2)
+    );
+    assert_eq!(
+        detect_season(
+            &[],
+            "[LoliHouse] Mashle 2nd Season - 12 [WebRip 1080p].mkv",
+            "Mashle",
+        ),
+        2
+    );
+    assert_eq!(
+        extract_episode("[LoliHouse] Mashle 2nd Season - 12 [WebRip 1080p].mkv").as_deref(),
+        Some("12")
+    );
+    assert_eq!(detect_season_in_text("Show Second Season - 05"), Some(2));
+    assert_eq!(detect_season_in_text("Show Season - 12 [1080p]"), None);
+    assert_eq!(detect_season_in_text("Show Season-03"), Some(3));
+
+    // 2. Bilingual CJK+Latin splitting with alphanumeric CJK ("3年A班") & CJK comma ("二十五，二十一")
+    let (q1, yr1, _) = clean_query_name("3年A班.Mr.Hiiragis.Homeroom.2019.S01.1080p.WEB-DL");
+    assert_eq!(yr1.as_deref(), Some("2019"));
+    let c1 = build_search_query_candidates("3年A班.Mr.Hiiragis.Homeroom.2019.S01.1080p.WEB-DL", &q1);
+    assert!(c1.iter().any(|c| c == "3年A班"), "cands={:?}", c1);
+    assert!(c1.iter().any(|c| c == "Mr Hiiragis Homeroom"), "cands={:?}", c1);
+
+    let (q2, yr2, _) = clean_query_name("二十五，二十一.Twenty.Five.Twenty.One.2022.S01.1080p");
+    assert_eq!(yr2.as_deref(), Some("2022"));
+    let c2 = build_search_query_candidates("二十五，二十一.Twenty.Five.Twenty.One.2022.S01.1080p", &q2);
+    assert!(c2.iter().any(|c| c == "二十五，二十一"), "cands={:?}", c2);
+    assert!(c2.iter().any(|c| c == "Twenty Five Twenty One"), "cands={:?}", c2);
+
+    // 3. Standalone local Season >= 2 without local S01 fetches prior TMDB seasons for cumulative offset
+    let items: Vec<RenameItem> = (15..=17)
+        .map(|ep| RenameItem {
+            src: PathBuf::from(format!("ep{}.mkv", ep)),
+            dst: PathBuf::from(format!("/tmp/Show (2020)/Season 02/Show S02E{}.mkv", ep)),
+            kind: ItemKind::Main,
+        })
+        .collect();
+    let (rec, cols, warn) = reconcile_tv_episodes(
+        items,
+        |_| Ok(HashMap::from([(1, "Season 1".into()), (2, "Season 2".into())])),
+        |_, s| match s {
+            1 => Ok((1..=12).map(|i| (i, format!("S1Ep{}", i))).collect()),
+            2 => Ok((1..=12).map(|i| (i, format!("S2Ep{}", i))).collect()),
+            _ => Ok(HashMap::new()),
+        },
+        77777,
+    );
+    assert!(cols.is_empty() && warn.is_none());
+    let paths: Vec<String> = rec
+        .iter()
+        .map(|x| x.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/Show S02E03.mkv")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p.ends_with("Season 02/Show S02E05.mkv")), "{:?}", paths);
+}

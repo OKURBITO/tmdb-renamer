@@ -1,6 +1,6 @@
 use crate::config::{MediaType, MediaTypePref};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -84,6 +84,7 @@ pub struct EpisodeGroupEntry {
 type SeasonCacheMap = Arc<Mutex<HashMap<(i64, i32), Vec<EpisodeDetail>>>>;
 type SearchCacheMap = Arc<Mutex<HashMap<(String, String, Option<String>), Vec<TMDBMatch>>>>;
 type AliasCacheMap = Arc<Mutex<HashMap<(MediaType, i64), Vec<String>>>>;
+type EpisodeGroupsCacheMap = Arc<Mutex<HashMap<i64, Vec<EpisodeGroupSummary>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchConfidence {
@@ -100,6 +101,7 @@ pub struct TMDBClient {
     tv_meta_cache: Arc<Mutex<HashMap<i64, TvMeta>>>,
     search_cache: SearchCacheMap,
     alias_cache: AliasCacheMap,
+    episode_groups_cache: EpisodeGroupsCacheMap,
 }
 
 impl TMDBClient {
@@ -136,6 +138,7 @@ impl TMDBClient {
             tv_meta_cache: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Arc::new(Mutex::new(HashMap::new())),
             alias_cache: Arc::new(Mutex::new(HashMap::new())),
+            episode_groups_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -201,6 +204,9 @@ impl TMDBClient {
     }
 
     /// Fetch cached TV show metadata and `{season_number: season_name}` (cached on success or 404).
+    /// When TMDB's native `/tv/{id}` collapses a multi-season show into a single Season 1 while
+    /// exposing a canonical multi-season `"Seasons"` Episode Group (e.g. Jujutsu Kaisen / SPY x FAMILY / Solo Leveling),
+    /// transparently promote that Episode Group's season/episode layout into `TvMeta` and `season_cache`.
     pub fn get_tv_meta(&self, tmdb_id: i64) -> Result<TvMeta, String> {
         if let Ok(cache) = self.tv_meta_cache.lock() {
             if let Some(hit) = cache.get(&tmdb_id) {
@@ -209,7 +215,10 @@ impl TMDBClient {
         }
 
         let path = format!("/tv/{}", tmdb_id);
-        let data = match self.get_json(&path, &[("language", "zh-CN")]) {
+        let data = match self.get_json(
+            &path,
+            &[("language", "zh-CN"), ("append_to_response", "episode_groups")],
+        ) {
             Ok(v) => v,
             Err(e) if e == "HTTP 404" => {
                 let empty = TvMeta::default();
@@ -281,13 +290,49 @@ impl TMDBClient {
             }
         }
 
-        let meta = TvMeta {
+        let ep_groups = data
+            .get("episode_groups")
+            .and_then(|v| v.get("results"))
+            .and_then(|v| v.as_array())
+            .map(|a| parse_episode_group_summaries_json(a))
+            .unwrap_or_default();
+        if !ep_groups.is_empty() {
+            if let Ok(mut cache) = self.episode_groups_cache.lock() {
+                cache.insert(tmdb_id, ep_groups.clone());
+            }
+        }
+
+        let mut meta = TvMeta {
             title,
             original_title,
             year,
             seasons: mapping,
             season_details: details,
         };
+
+        let native_regular = meta
+            .seasons
+            .keys()
+            .chain(meta.season_details.keys())
+            .copied()
+            .filter(|&k| k > 0)
+            .collect::<HashSet<_>>()
+            .len();
+
+        if let Some(canonical) = pick_canonical_seasons_group(&ep_groups, native_regular) {
+            if let Ok((g_names, entries)) = self.fetch_episode_group_parsed(&canonical.id) {
+                if let Some(grouped) =
+                    apply_canonical_episode_group_to_meta(&mut meta, &g_names, &entries)
+                {
+                    if let Ok(mut cache) = self.season_cache.lock() {
+                        for (s_num, eps) in grouped {
+                            cache.insert((tmdb_id, s_num), eps);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Ok(mut cache) = self.tv_meta_cache.lock() {
             cache.insert(tmdb_id, meta.clone());
         }
@@ -307,6 +352,19 @@ impl TMDBClient {
         if let Ok(cache) = self.season_cache.lock() {
             if let Some(hit) = cache.get(&(tmdb_id, season_number)) {
                 return Ok(hit.clone());
+            }
+        }
+
+        let meta_cached = self
+            .tv_meta_cache
+            .lock()
+            .map(|c| c.contains_key(&tmdb_id))
+            .unwrap_or(false);
+        if !meta_cached && self.get_tv_meta(tmdb_id).is_ok() {
+            if let Ok(cache) = self.season_cache.lock() {
+                if let Some(hit) = cache.get(&(tmdb_id, season_number)) {
+                    return Ok(hit.clone());
+                }
             }
         }
 
@@ -372,89 +430,44 @@ impl TMDBClient {
     }
 
     pub fn get_tv_episode_groups(&self, tmdb_id: i64) -> Result<Vec<EpisodeGroupSummary>, String> {
+        if let Ok(cache) = self.episode_groups_cache.lock() {
+            if let Some(hit) = cache.get(&tmdb_id) {
+                return Ok(hit.clone());
+            }
+        }
         let path = format!("/tv/{}/episode_groups", tmdb_id);
         let data = match self.get_json(&path, &[]) {
             Ok(v) => v,
             Err(e) if e == "HTTP 404" => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut out = Vec::new();
-        if let Some(arr) = data.get("results").and_then(|v| v.as_array()) {
-            for g in arr {
-                let id = g.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                if id.is_empty() {
-                    continue;
-                }
-                out.push(EpisodeGroupSummary {
-                    id,
-                    name: g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-                    group_type: g.get("type").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    episode_count: g.get("episode_count").and_then(|v| v.as_i64()).unwrap_or(0),
-                    group_count: g.get("group_count").and_then(|v| v.as_i64()).unwrap_or(0),
-                });
-            }
+        let out = data
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|a| parse_episode_group_summaries_json(a))
+            .unwrap_or_default();
+        if let Ok(mut cache) = self.episode_groups_cache.lock() {
+            cache.insert(tmdb_id, out.clone());
         }
         Ok(out)
     }
 
-    pub fn get_episode_group_entries(&self, group_id: &str) -> Result<Vec<EpisodeGroupEntry>, String> {
+    fn fetch_episode_group_parsed(
+        &self,
+        group_id: &str,
+    ) -> Result<(HashMap<i32, String>, Vec<EpisodeGroupEntry>), String> {
         let path = format!("/tv/episode_group/{}", group_id);
         let data = match self.get_json(&path, &[("language", "zh-CN")]) {
             Ok(v) => v,
-            Err(e) if e == "HTTP 404" => return Ok(Vec::new()),
+            Err(e) if e == "HTTP 404" => return Ok((HashMap::new(), Vec::new())),
             Err(e) => return Err(e),
         };
-        let mut groups_raw: Vec<&Value> = data
-            .get("groups")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().collect())
-            .unwrap_or_default();
-        groups_raw.sort_by_key(|g| g.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX));
+        Ok(parse_episode_group_payload(&data))
+    }
 
-        let mut out = Vec::new();
-        let mut next_season = 1i32;
-        for g in groups_raw {
-            let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let low = gname.to_ascii_lowercase();
-            let g_season = if low == "specials" || low == "ova" || gname == "特别篇" {
-                0
-            } else {
-                let assigned = next_season;
-                next_season += 1;
-                assigned
-            };
-
-            let mut eps_raw: Vec<(i64, usize, &Value)> = g
-                .get("episodes")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .enumerate()
-                        .map(|(idx, ep)| {
-                            let ord = ep.get("order").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
-                            (ord, idx, ep)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            eps_raw.sort_by_key(|(ord, idx, _)| (*ord, *idx));
-
-            for (pos, (_, _, ep)) in eps_raw.into_iter().enumerate() {
-                let aired_season = ep.get("season_number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let aired_episode = ep.get("episode_number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let name = ep.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let air_date = ep.get("air_date").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                out.push(EpisodeGroupEntry {
-                    group_season: g_season,
-                    group_episode: (pos + 1) as i32,
-                    aired_season,
-                    aired_episode,
-                    name,
-                    air_date,
-                });
-            }
-        }
-        Ok(out)
+    pub fn get_episode_group_entries(&self, group_id: &str) -> Result<Vec<EpisodeGroupEntry>, String> {
+        self.fetch_episode_group_parsed(group_id)
+            .map(|(_, entries)| entries)
     }
 
     /// Fetch alternative titles and `zh-TW`/`zh-HK`/`en-US`/`ja-JP` translations for secondary disambiguation.
@@ -974,4 +987,215 @@ pub fn score_and_rank_matches(
     preferred_type: Option<MediaType>,
 ) -> MatchConfidence {
     score_and_rank_matches_with_aliases(matches, queries, year_hint, preferred_type, &HashMap::new())
+}
+
+pub fn parse_episode_group_summaries_json(arr: &[Value]) -> Vec<EpisodeGroupSummary> {
+    let mut out = Vec::new();
+    for g in arr {
+        let id = g
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        out.push(EpisodeGroupSummary {
+            id,
+            name: g
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            group_type: g.get("type").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            episode_count: g.get("episode_count").and_then(|v| v.as_i64()).unwrap_or(0),
+            group_count: g.get("group_count").and_then(|v| v.as_i64()).unwrap_or(0),
+        });
+    }
+    out
+}
+
+/// Select TMDB's canonical `"Seasons"` Episode Group when native `/tv/{id}` collapses a multi-season
+/// series (commonly anime such as Jujutsu Kaisen or SPY x FAMILY) into a single Season 1.
+pub fn pick_canonical_seasons_group(
+    groups: &[EpisodeGroupSummary],
+    native_regular_seasons: usize,
+) -> Option<&EpisodeGroupSummary> {
+    if native_regular_seasons > 1 || groups.is_empty() {
+        return None;
+    }
+    // Prefer exact "Seasons" (excluding Story Arcs type=5), keeping TMDB's earliest listing first
+    // so the show's primary Default order group wins over later duplicates.
+    groups
+        .iter()
+        .find(|g| g.group_count >= 2 && g.group_type != 5 && g.name.eq_ignore_ascii_case("seasons"))
+        .or_else(|| {
+            groups.iter().find(|g| {
+                g.group_count >= 2
+                    && g.group_type != 5
+                    && (g.name.eq_ignore_ascii_case("season")
+                        || g.name.eq_ignore_ascii_case("season order")
+                        || g.name == "分季")
+            })
+        })
+}
+
+pub fn parse_episode_group_payload(
+    data: &Value,
+) -> (HashMap<i32, String>, Vec<EpisodeGroupEntry>) {
+    let mut groups_raw: Vec<&Value> = data
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    groups_raw.sort_by_key(|g| g.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX));
+
+    let mut group_names: HashMap<i32, String> = HashMap::new();
+    let mut out = Vec::new();
+    let mut used_seasons: HashSet<i32> = HashSet::new();
+    let mut ep_counters: HashMap<i32, i32> = HashMap::new();
+    let mut next_season = 1i32;
+
+    for g in groups_raw {
+        let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let low = gname.to_ascii_lowercase();
+        let g_season = if low == "specials"
+            || low == "ova"
+            || low == "ovas"
+            || gname == "特别篇"
+            || gname == "第0季"
+        {
+            0
+        } else {
+            let explicit = crate::parser_rules::detect_season_in_text(gname)
+                .filter(|&s| s >= 1 && !used_seasons.contains(&s));
+            let assigned = explicit.unwrap_or(next_season);
+            used_seasons.insert(assigned);
+            while used_seasons.contains(&next_season) {
+                next_season += 1;
+            }
+            assigned
+        };
+        if !gname.is_empty() {
+            group_names.entry(g_season).or_insert_with(|| gname.to_string());
+        }
+
+        let mut eps_raw: Vec<(i64, usize, &Value)> = g
+            .get("episodes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(idx, ep)| {
+                        let ord = ep.get("order").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                        (ord, idx, ep)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        eps_raw.sort_by_key(|(ord, idx, _)| (*ord, *idx));
+
+        let counter = ep_counters.entry(g_season).or_insert(0);
+        for (_, _, ep) in eps_raw {
+            *counter += 1;
+            let aired_season = ep
+                .get("season_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let aired_episode = ep
+                .get("episode_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let name = ep
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let air_date = ep
+                .get("air_date")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.push(EpisodeGroupEntry {
+                group_season: g_season,
+                group_episode: *counter,
+                aired_season,
+                aired_episode,
+                name,
+                air_date,
+            });
+        }
+    }
+    (group_names, out)
+}
+
+pub fn apply_canonical_episode_group_to_meta(
+    meta: &mut TvMeta,
+    group_names: &HashMap<i32, String>,
+    entries: &[EpisodeGroupEntry],
+) -> Option<HashMap<i32, Vec<EpisodeDetail>>> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut grouped: HashMap<i32, Vec<EpisodeDetail>> = HashMap::new();
+    for e in entries {
+        grouped
+            .entry(e.group_season)
+            .or_default()
+            .push(EpisodeDetail {
+                season_number: e.group_season,
+                episode_number: e.group_episode,
+                name: e.name.clone(),
+                air_date: e.air_date.clone(),
+            });
+    }
+    let regular_cnt = grouped.keys().filter(|&&k| k >= 1).count();
+    if regular_cnt < 2 {
+        return None;
+    }
+
+    let has_group_s0 = grouped.contains_key(&0);
+    meta.seasons.retain(|&k, _| k == 0 && !has_group_s0);
+    meta.season_details.retain(|&k, _| k == 0 && !has_group_s0);
+
+    for (s_num, eps) in &mut grouped {
+        eps.sort_by_key(|e| e.episode_number);
+        let s_name = group_names
+            .get(s_num)
+            .cloned()
+            .unwrap_or_else(|| {
+                if *s_num == 0 {
+                    "Specials".to_string()
+                } else {
+                    format!("Season {}", s_num)
+                }
+            });
+        let s_year = eps
+            .iter()
+            .filter_map(|e| {
+                let d = e.air_date.trim();
+                (d.len() >= 4 && d.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()))
+                    .then(|| d[..4].to_string())
+            })
+            .min()
+            .unwrap_or_default();
+        if !s_name.is_empty() {
+            meta.seasons.insert(*s_num, s_name.clone());
+        }
+        meta.season_details.insert(
+            *s_num,
+            SeasonMeta {
+                season_number: *s_num,
+                name: s_name,
+                year: s_year,
+                episode_count: eps.len(),
+            },
+        );
+    }
+
+    Some(grouped)
 }

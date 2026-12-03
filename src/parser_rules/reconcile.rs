@@ -414,16 +414,53 @@ where
                 .get(s)
                 .and_then(|m| m.keys().copied().max())
                 .unwrap_or(0);
-            if *s > 1 && tmdb_ep_maps.contains_key(s) {
-                let candidate_off = if prev_tmdb_max > 0 && mn > prev_tmdb_max {
-                    Some(prev_tmdb_max)
+            if *s > 1 && tmdb_ep_maps.contains_key(s) && !eps.is_empty() {
+                let already_fits = tmdb_ep_maps
+                    .get(s)
+                    .map(|m| m.contains_key(&mn))
+                    .unwrap_or(false);
+                let mut prior_tmdb_sum = prev_tmdb_max;
+                if !already_fits && (prior_tmdb_sum == 0 || mn > tmdb_max) {
+                    let mut sum = 0i32;
+                    let mut valid_chain = true;
+                    for &ts in &tmdb_seasons {
+                        if ts < 1 || ts >= *s {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            tmdb_ep_maps.entry(ts)
+                        {
+                            if let Ok(m) = season_fetcher(tmdb_id, ts) {
+                                e.insert(m);
+                            }
+                        }
+                        if let Some(m) = tmdb_ep_maps.get(&ts) {
+                            let ts_min = m.keys().copied().filter(|&k| k > 0).min().unwrap_or(0);
+                            let ts_max = m.keys().copied().filter(|&k| k > 0).max().unwrap_or(0);
+                            if ts_max > 0 && ts_min == 1 {
+                                sum += ts_max;
+                            } else {
+                                valid_chain = false;
+                                break;
+                            }
+                        } else {
+                            valid_chain = false;
+                            break;
+                        }
+                    }
+                    if valid_chain && sum > 0 {
+                        prior_tmdb_sum = sum;
+                    }
+                }
+                let candidate_off = if prior_tmdb_sum > 0 && mn > prior_tmdb_sum {
+                    Some(prior_tmdb_sum)
                 } else if prev_local_max > 0 && mn == prev_local_max + 1 {
                     Some(prev_local_max)
                 } else {
                     None
                 };
                 if let (Some(off), Some(m)) = (candidate_off, tmdb_ep_maps.get(s)) {
-                    if m.contains_key(&(mn - off)) && !m.contains_key(&mn) {
+                    if !m.contains_key(&mn) && m.contains_key(&(mn - off)) {
                         for &ep_int in eps {
                             target_map.insert((*s, ep_int), (*s, (ep_int - off).max(1)));
                         }

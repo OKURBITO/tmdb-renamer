@@ -941,7 +941,13 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
     static RE_CJK_LATIN: OnceLock<Regex> = OnceLock::new();
     static RE_CJK_TRAIL_DIGIT: OnceLock<Regex> = OnceLock::new();
     let re_cl = RE_CJK_LATIN.get_or_init(|| {
-        Regex::new(r"^([\p{Han}][\p{Han}\p{Hiragana}\p{Katakana}0-9：·\-]{1,30})\s+([A-Za-z][A-Za-z0-9\s:'\-]{2,50})$").unwrap()
+        Regex::new(concat!(
+            r"^([0-9A-Za-z\p{Han}\p{Hiragana}\p{Katakana}：·\-，、！!？\?]{0,20}",
+            r"[\p{Han}\p{Hiragana}\p{Katakana}]",
+            r"[0-9A-Za-z\p{Han}\p{Hiragana}\p{Katakana}：·\-，、！!？\?]{0,20})",
+            r"\s+([A-Za-z][A-Za-z0-9\s:'\-\.,!&]{2,60})$"
+        ))
+        .unwrap()
     });
     let re_td = RE_CJK_TRAIL_DIGIT.get_or_init(|| {
         Regex::new(r"^([\p{Han}]{2,20})([2-9])$").unwrap()

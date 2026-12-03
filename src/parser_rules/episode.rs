@@ -141,18 +141,6 @@ pub fn detect_season_in_text(text: &str) -> Option<i32> {
     static RE_CN_S: OnceLock<Regex> = OnceLock::new();
     static RE_CN_KI: OnceLock<Regex> = OnceLock::new();
 
-    let re_s = RE_SEASON.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z])Season[\s._-]*0*(\d{1,2})(?:[^A-Za-z0-9]|$)").unwrap()
-    });
-    if let Some(c) = re_s.captures(text) {
-        return c[1].parse().ok();
-    }
-    let re_short = RE_SHORT_S.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])S0*(\d{1,2})(?:[\s._\-\[\]()（）]|$)").unwrap()
-    });
-    if let Some(c) = re_short.captures(text) {
-        return c[1].parse().ok();
-    }
     let re_ord = RE_ORD_S
         .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})(?:st|nd|rd|th)[\s._-]*Season\b").unwrap());
     if let Some(c) = re_ord.captures(text) {
@@ -175,6 +163,18 @@ pub fn detect_season_in_text(text: &str) -> Option<i32> {
             "tenth" => Some(10),
             _ => None,
         };
+    }
+    let re_s = RE_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z])Season(?:[\s._]*|-)0*(\d{1,2})(?:[^A-Za-z0-9]|$)").unwrap()
+    });
+    if let Some(c) = re_s.captures(text) {
+        return c[1].parse().ok();
+    }
+    let re_short = RE_SHORT_S.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^A-Za-z0-9])S0*(\d{1,2})(?:[\s._\-\[\]()（）]|$)").unwrap()
+    });
+    if let Some(c) = re_short.captures(text) {
+        return c[1].parse().ok();
     }
     let re_cn = RE_CN_S.get_or_init(|| Regex::new(r"第([一二三四五六七八九十\d]+)[季期]").unwrap());
     if let Some(c) = re_cn.captures(text) {
