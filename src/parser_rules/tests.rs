@@ -2477,3 +2477,75 @@ fn test_ordinal_season_dash_ep_bilingual_cjk_and_standalone_s02_cumulative_offse
     assert!(paths.iter().any(|p| p.ends_with("Season 02/Show S02E03.mkv")), "{:?}", paths);
     assert!(paths.iter().any(|p| p.ends_with("Season 02/Show S02E05.mkv")), "{:?}", paths);
 }
+
+#[test]
+fn test_mixed_bilingual_title_beats_uncomparable_cjk_spinoff_like_uma_musume() {
+    use crate::tmdb_client::{
+        has_strong_direct_title_match, score_and_rank_matches, score_and_rank_matches_with_aliases,
+        MatchConfidence,
+    };
+
+    let cands = vec!["Uma Musume Pretty Derby".to_string()];
+    let make_candidates = || {
+        vec![
+            TMDBMatch {
+                tmdb_id: 77694,
+                media_type: MediaType::Tv,
+                title: "赛马娘 Pretty Derby".into(),
+                original_title: "ウマ娘 プリティーダービー".into(),
+                year: "2018".into(),
+                popularity: 18.0,
+                vote_count: 140,
+                ..TMDBMatch::default()
+            },
+            TMDBMatch {
+                tmdb_id: 101668,
+                media_type: MediaType::Tv,
+                title: "赛马娘四格".into(),
+                original_title: "うまよん".into(),
+                year: "2020".into(),
+                popularity: 4.0,
+                vote_count: 25,
+                ..TMDBMatch::default()
+            },
+            TMDBMatch {
+                tmdb_id: 223251,
+                media_type: MediaType::Tv,
+                title: "赛马娘 Pretty Derby 巅峰之路".into(),
+                original_title: "ウマ娘 プリティーダービー ROAD TO THE TOP".into(),
+                year: "2023".into(),
+                popularity: 8.0,
+                vote_count: 35,
+                ..TMDBMatch::default()
+            },
+        ]
+    };
+
+    let mut m_direct = make_candidates();
+    assert!(!has_strong_direct_title_match(&m_direct[0], &cands));
+    let conf_direct = score_and_rank_matches(&mut m_direct, &cands, None, Some(MediaType::Tv));
+    assert_eq!(conf_direct, MatchConfidence::High);
+    assert_eq!(m_direct[0].tmdb_id, 77694);
+
+    // Even if Umayon appeared first or had higher popularity, alias disambiguation + mixed-script floor pick 77694
+    let mut m_rev = make_candidates();
+    m_rev.swap(0, 1);
+    let mut alias_map = HashMap::new();
+    alias_map.insert(
+        (MediaType::Tv, 77694),
+        vec!["Uma Musume: Pretty Derby".into(), "Umamusume: Pretty Derby".into()],
+    );
+    alias_map.insert(
+        (MediaType::Tv, 101668),
+        vec!["Umayon".into(), "Uma Musume: Pretty Derby Yonkoma".into()],
+    );
+    let conf_alias = score_and_rank_matches_with_aliases(
+        &mut m_rev,
+        &cands,
+        None,
+        Some(MediaType::Tv),
+        &alias_map,
+    );
+    assert_eq!(conf_alias, MatchConfidence::High);
+    assert_eq!(m_rev[0].tmdb_id, 77694);
+}

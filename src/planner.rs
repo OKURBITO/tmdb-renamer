@@ -1327,11 +1327,17 @@ fn rank_with_alias_fallback(
     preferred_type: Option<MediaType>,
 ) -> MatchConfidence {
     let conf = score_and_rank_matches(matches, cands, year_hint, preferred_type);
-    if conf == MatchConfidence::High || matches.is_empty() {
+    if matches.is_empty() {
+        return conf;
+    }
+    let need_alias_disambig = conf == MatchConfidence::Low
+        || (matches.len() >= 2
+            && !crate::tmdb_client::has_strong_direct_title_match(&matches[0], cands));
+    if !need_alias_disambig {
         return conf;
     }
     let mut aliases: HashMap<(MediaType, i64), Vec<String>> = HashMap::new();
-    for m in matches.iter().take(3) {
+    for m in matches.iter().take(4) {
         let fetched = client.fetch_candidate_aliases(m.tmdb_id, m.media_type);
         if !fetched.is_empty() {
             aliases.insert((m.media_type, m.tmdb_id), fetched);

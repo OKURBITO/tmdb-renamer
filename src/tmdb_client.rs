@@ -912,7 +912,43 @@ pub fn score_and_rank_matches_with_aliases(
                     let (t_cjk, t_lat) = script_profile(cand_t);
                     if (q_cjk && t_cjk) || (q_lat && t_lat) {
                         comparable = true;
-                        let sim = title_similarity(qt, cand_t);
+                        let mut sim = title_similarity(qt, cand_t);
+                        // Bilingual localized titles like "赛马娘 Pretty Derby" pair a translated CJK prefix
+                        // with the original Latin subtitle; if a pure-Latin query matches most Latin words
+                        // inside that mixed title, do not score it below an uncomparable pure-CJK title (0.72).
+                        if !q_cjk && q_lat && t_cjk && t_lat {
+                            let cand_lat: String = cand_t
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+                                .collect();
+                            let (cand_lat_toks, cand_lat_comp) = norm_tokens_and_compact(&cand_lat);
+                            let (q_toks, q_comp) = norm_tokens_and_compact(qt);
+                            let lat_char_len = cand_lat_comp.chars().count();
+                            if lat_char_len >= 4 && !cand_lat_toks.is_empty() && !q_toks.is_empty() {
+                                let mut matched_toks = 0usize;
+                                let mut rem_q = q_toks;
+                                for lt in &cand_lat_toks {
+                                    if let Some(pos) = rem_q.iter().position(|x| x == lt) {
+                                        matched_toks += 1;
+                                        rem_q.swap_remove(pos);
+                                    }
+                                }
+                                let lat_cov = (matched_toks as f32) / (cand_lat_toks.len() as f32);
+                                if lat_cov >= 0.80 {
+                                    let q_cov = (lat_char_len as f32
+                                        / q_comp.chars().count().max(1) as f32)
+                                        .min(1.0);
+                                    let cjk_chars = cand_t
+                                        .chars()
+                                        .filter(|c| !c.is_ascii_alphanumeric() && !c.is_whitespace())
+                                        .count();
+                                    let mixed_floor = (0.72 + 0.14 * q_cov
+                                        - 0.008 * (cjk_chars as f32))
+                                        .max(0.73);
+                                    sim = sim.max(mixed_floor);
+                                }
+                            }
+                        }
                         if sim > best_same_script_sim {
                             best_same_script_sim = sim;
                         }
@@ -987,6 +1023,28 @@ pub fn score_and_rank_matches(
     preferred_type: Option<MediaType>,
 ) -> MatchConfidence {
     score_and_rank_matches_with_aliases(matches, queries, year_hint, preferred_type, &HashMap::new())
+}
+
+/// Return true when `m` already strongly matches one of `queries` directly in the same script
+/// without needing secondary alias/translation lookups to disambiguate competing candidates.
+pub fn has_strong_direct_title_match(m: &TMDBMatch, queries: &[String]) -> bool {
+    for q in queries {
+        let qt = q.trim();
+        if qt.is_empty() {
+            continue;
+        }
+        let (q_cjk, q_lat) = script_profile(qt);
+        for cand_t in [m.title.as_str(), m.original_title.as_str()] {
+            if cand_t.trim().is_empty() {
+                continue;
+            }
+            let (t_cjk, t_lat) = script_profile(cand_t);
+            if ((q_cjk && t_cjk) || (q_lat && t_lat)) && title_similarity(qt, cand_t) >= 0.85 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn parse_episode_group_summaries_json(arr: &[Value]) -> Vec<EpisodeGroupSummary> {
