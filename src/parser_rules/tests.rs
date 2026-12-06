@@ -2549,3 +2549,87 @@ fn test_mixed_bilingual_title_beats_uncomparable_cjk_spinoff_like_uma_musume() {
     assert_eq!(conf_alias, MatchConfidence::High);
     assert_eq!(m_rev[0].tmdb_id, 77694);
 }
+
+#[test]
+fn test_v316_review_final_season_cut_alias_skip_and_ep_group_toggle() {
+    use crate::config::AppConfig;
+    use crate::tmdb_client::{score_and_rank_matches_with_disambig, MatchConfidence};
+
+    // 1. "Final Season / 完结篇" truncation removes trailing bracketed/CJK resolution tags
+    assert_eq!(
+        clean_query_name("进击的巨人 Final Season 完结篇（前篇+后篇）1080P蓝光").0,
+        "进击的巨人"
+    );
+    assert_eq!(
+        clean_query_name("Attack on Titan The Final Season 1080p").0,
+        "Attack on Titan"
+    );
+    assert_eq!(clean_query_name("进击的巨人完结篇 1080p").0, "进击的巨人");
+
+    // 2. Skip secondary alias requests when Top 1 has exact/±1 year match and clear score lead (>= 0.15)
+    let mut romaji_clear = vec![
+        TMDBMatch {
+            tmdb_id: 1429,
+            media_type: MediaType::Tv,
+            title: "进击的巨人".into(),
+            original_title: "進撃の巨人".into(),
+            year: "2013".into(),
+            popularity: 120.0,
+            vote_count: 6000,
+            ..TMDBMatch::default()
+        },
+        TMDBMatch {
+            tmdb_id: 99999,
+            media_type: MediaType::Tv,
+            title: "进击的巨人 番外".into(),
+            original_title: "進撃の巨人 番外".into(),
+            year: "2018".into(),
+            popularity: 10.0,
+            vote_count: 50,
+            ..TMDBMatch::default()
+        },
+    ];
+    let (conf_clear, need_alias_clear) = score_and_rank_matches_with_disambig(
+        &mut romaji_clear,
+        &["Shingeki no Kyojin".into()],
+        Some("2013"),
+        Some(MediaType::Tv),
+    );
+    assert_eq!(conf_clear, MatchConfidence::High);
+    assert!(!need_alias_clear);
+    assert_eq!(romaji_clear[0].tmdb_id, 1429);
+
+    // Competing no-year cross-script candidates still trigger alias disambiguation
+    let mut uma_ambig = vec![
+        TMDBMatch {
+            tmdb_id: 77694,
+            media_type: MediaType::Tv,
+            title: "赛马娘 Pretty Derby".into(),
+            original_title: "ウマ娘 プリティーダービー".into(),
+            year: "2018".into(),
+            ..TMDBMatch::default()
+        },
+        TMDBMatch {
+            tmdb_id: 223251,
+            media_type: MediaType::Tv,
+            title: "赛马娘 Pretty Derby 巅峰之路".into(),
+            original_title: "ウマ娘 ROAD TO THE TOP".into(),
+            year: "2023".into(),
+            ..TMDBMatch::default()
+        },
+    ];
+    let (_, need_alias_uma) = score_and_rank_matches_with_disambig(
+        &mut uma_ambig,
+        &["Uma Musume Pretty Derby".into()],
+        None,
+        Some(MediaType::Tv),
+    );
+    assert!(need_alias_uma);
+
+    // 3. AppConfig prefer_episode_group_seasons defaults to false (Emby/Plex Aired Order safe)
+    let def_cfg = AppConfig::default();
+    assert!(!def_cfg.prefer_episode_group_seasons);
+    let parsed_true: AppConfig =
+        serde_json::from_str(r#"{"prefer_episode_group_seasons": true}"#).unwrap();
+    assert!(parsed_true.prefer_episode_group_seasons);
+}

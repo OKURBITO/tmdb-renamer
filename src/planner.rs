@@ -12,8 +12,8 @@ use crate::parser_rules::{
     FolderPlan, ItemKind, PlanStatus, ReconcileContext, RenameItem,
 };
 use crate::tmdb_client::{
-    score_and_rank_matches, score_and_rank_matches_with_aliases, MatchConfidence, TMDBClient,
-    TMDBMatch,
+    score_and_rank_matches_with_aliases, score_and_rank_matches_with_disambig, MatchConfidence,
+    TMDBClient, TMDBMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1326,18 +1326,13 @@ fn rank_with_alias_fallback(
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
 ) -> MatchConfidence {
-    let conf = score_and_rank_matches(matches, cands, year_hint, preferred_type);
-    if matches.is_empty() {
-        return conf;
-    }
-    let need_alias_disambig = conf == MatchConfidence::Low
-        || (matches.len() >= 2
-            && !crate::tmdb_client::has_strong_direct_title_match(&matches[0], cands));
-    if !need_alias_disambig {
+    let (conf, need_alias_disambig) =
+        score_and_rank_matches_with_disambig(matches, cands, year_hint, preferred_type);
+    if !need_alias_disambig || matches.is_empty() {
         return conf;
     }
     let mut aliases: HashMap<(MediaType, i64), Vec<String>> = HashMap::new();
-    for m in matches.iter().take(4) {
+    for m in matches.iter().take(3) {
         let fetched = client.fetch_candidate_aliases(m.tmdb_id, m.media_type);
         if !fetched.is_empty() {
             aliases.insert((m.media_type, m.tmdb_id), fetched);

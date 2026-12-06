@@ -66,7 +66,7 @@ pub struct RenamerApp {
     pub popup_title: Option<String>,
     pub popup_body: String,
     pub logo_tex: Option<egui::TextureHandle>,
-    pub cached_client: Option<(String, String, TMDBClient)>,
+    pub cached_client: Option<(String, String, bool, TMDBClient)>,
 }
 
 pub fn run() -> eframe::Result<()> {
@@ -210,13 +210,14 @@ impl RenamerApp {
     pub fn get_or_create_client(&mut self) -> Result<TMDBClient, String> {
         let key = self.cfg.api_key.trim().to_string();
         let proxy = self.cfg.proxy.trim().to_string();
-        if let Some((ck, cp, client)) = &self.cached_client {
-            if *ck == key && *cp == proxy {
+        let prefer_eg = self.cfg.prefer_episode_group_seasons;
+        if let Some((ck, cp, ceg, client)) = &self.cached_client {
+            if *ck == key && *cp == proxy && *ceg == prefer_eg {
                 return Ok(client.clone());
             }
         }
-        let client = TMDBClient::new(&key, &proxy)?;
-        self.cached_client = Some((key, proxy, client.clone()));
+        let client = TMDBClient::new(&key, &proxy)?.with_prefer_episode_group_seasons(prefer_eg);
+        self.cached_client = Some((key, proxy, prefer_eg, client.clone()));
         Ok(client)
     }
 

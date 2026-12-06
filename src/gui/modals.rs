@@ -192,6 +192,15 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
                     .on_hover_text(
                         "提示：飞牛影视 / Kodi / Emby 兼容良好；Plex 及部分版本 Jellyfin 严格依赖纯 Season 01 目录名，开启前请按媒体库类型权衡。",
                     );
+                toggle_pill(
+                    ui,
+                    &mut app.cfg.prefer_episode_group_seasons,
+                    "优先 TMDB 分季剧集组 (Seasons)",
+                    pal,
+                )
+                .on_hover_text(
+                    "开启后：如《咒术回战》《间谍过家家》等在 TMDB 原生 API 合并为 Season 1 但存在官方 Seasons 剧集组的番剧，自动按剧集组拆分为 Season 01/02/03（需在 Emby / Plex 中将该剧集排序改为 Production / Absolute 剧集组）。\n关闭（默认）：严格遵循 TMDB 默认播出顺序（Aired Order），兼容 Emby / Jellyfin / Plex 开箱默认刮削。",
+                );
                 toggle_pill(ui, &mut app.cfg.append_ep_title, "SxxExx 后追加单集标题", pal);
                 toggle_pill(ui, &mut app.cfg.keep_version_tag, "保留多版本后缀", pal)
                     .on_hover_text(

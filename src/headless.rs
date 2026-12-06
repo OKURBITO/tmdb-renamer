@@ -990,7 +990,9 @@ pub fn run_cli(action: CliAction) -> i32 {
         }
         CliAction::AutoRun(opts) => {
             let cfg = AppConfig::load();
-            let client = match TMDBClient::new(&cfg.api_key, &cfg.proxy) {
+            let client = match TMDBClient::new(&cfg.api_key, &cfg.proxy)
+                .map(|c| c.with_prefer_episode_group_seasons(cfg.prefer_episode_group_seasons))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("TMDB 初始化失败: {}", e);
@@ -1009,7 +1011,9 @@ pub fn run_cli(action: CliAction) -> i32 {
         }
         CliAction::Watch(opts) => {
             let cfg = AppConfig::load();
-            let client = match TMDBClient::new(&cfg.api_key, &cfg.proxy) {
+            let client = match TMDBClient::new(&cfg.api_key, &cfg.proxy)
+                .map(|c| c.with_prefer_episode_group_seasons(cfg.prefer_episode_group_seasons))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("TMDB 初始化失败: {}", e);

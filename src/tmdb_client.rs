@@ -3,9 +3,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BASE_URL: &str = "https://api.themoviedb.org/3";
+const MIN_REQ_INTERVAL: Duration = Duration::from_millis(35);
 
 #[derive(Debug, Clone, Default)]
 pub struct TMDBMatch {
@@ -97,6 +98,8 @@ pub struct TMDBClient {
     credential: String,
     agent: ureq::Agent,
     max_retries: usize,
+    prefer_episode_group_seasons: bool,
+    rate_limiter: Arc<Mutex<Option<Instant>>>,
     season_cache: SeasonCacheMap,
     tv_meta_cache: Arc<Mutex<HashMap<i64, TvMeta>>>,
     search_cache: SearchCacheMap,
@@ -134,12 +137,38 @@ impl TMDBClient {
             credential: cred,
             agent: builder.build(),
             max_retries: 2,
+            prefer_episode_group_seasons: false,
+            rate_limiter: Arc::new(Mutex::new(None)),
             season_cache: Arc::new(Mutex::new(HashMap::new())),
             tv_meta_cache: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Arc::new(Mutex::new(HashMap::new())),
             alias_cache: Arc::new(Mutex::new(HashMap::new())),
             episode_groups_cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Control whether `get_tv_meta` promotes TMDB's canonical `"Seasons"` Episode Group
+    /// (e.g. Jujutsu Kaisen / SPY x FAMILY) when native `/tv/{id}` exposes only Season 1.
+    pub fn with_prefer_episode_group_seasons(mut self, enabled: bool) -> Self {
+        self.prefer_episode_group_seasons = enabled;
+        self
+    }
+
+    fn throttle_request(&self) {
+        let wait_dur = if let Ok(mut guard) = self.rate_limiter.lock() {
+            let now = Instant::now();
+            let target = match *guard {
+                Some(prev) if prev + MIN_REQ_INTERVAL > now => prev + MIN_REQ_INTERVAL,
+                _ => now,
+            };
+            *guard = Some(target);
+            target.saturating_duration_since(now)
+        } else {
+            Duration::ZERO
+        };
+        if !wait_dur.is_zero() {
+            thread::sleep(wait_dur);
+        }
     }
 
     fn get_json(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, String> {
@@ -160,6 +189,7 @@ impl TMDBClient {
 
         let mut last_err = String::new();
         for attempt in 0..=self.max_retries {
+            self.throttle_request();
             let mut req = self.agent.get(&url).set("Accept", "application/json");
             if is_bearer {
                 req = req.set("Authorization", &format!("Bearer {}", self.credential));
@@ -290,13 +320,14 @@ impl TMDBClient {
             }
         }
 
+        let has_ep_groups_field = data.get("episode_groups").is_some();
         let ep_groups = data
             .get("episode_groups")
             .and_then(|v| v.get("results"))
             .and_then(|v| v.as_array())
             .map(|a| parse_episode_group_summaries_json(a))
             .unwrap_or_default();
-        if !ep_groups.is_empty() {
+        if has_ep_groups_field {
             if let Ok(mut cache) = self.episode_groups_cache.lock() {
                 cache.insert(tmdb_id, ep_groups.clone());
             }
@@ -310,23 +341,25 @@ impl TMDBClient {
             season_details: details,
         };
 
-        let native_regular = meta
-            .seasons
-            .keys()
-            .chain(meta.season_details.keys())
-            .copied()
-            .filter(|&k| k > 0)
-            .collect::<HashSet<_>>()
-            .len();
+        if self.prefer_episode_group_seasons {
+            let native_regular = meta
+                .seasons
+                .keys()
+                .chain(meta.season_details.keys())
+                .copied()
+                .filter(|&k| k > 0)
+                .collect::<HashSet<_>>()
+                .len();
 
-        if let Some(canonical) = pick_canonical_seasons_group(&ep_groups, native_regular) {
-            if let Ok((g_names, entries)) = self.fetch_episode_group_parsed(&canonical.id) {
-                if let Some(grouped) =
-                    apply_canonical_episode_group_to_meta(&mut meta, &g_names, &entries)
-                {
-                    if let Ok(mut cache) = self.season_cache.lock() {
-                        for (s_num, eps) in grouped {
-                            cache.insert((tmdb_id, s_num), eps);
+            if let Some(canonical) = pick_canonical_seasons_group(&ep_groups, native_regular) {
+                if let Ok((g_names, entries)) = self.fetch_episode_group_parsed(&canonical.id) {
+                    if let Some(grouped) =
+                        apply_canonical_episode_group_to_meta(&mut meta, &g_names, &entries)
+                    {
+                        if let Ok(mut cache) = self.season_cache.lock() {
+                            for (s_num, eps) in grouped {
+                                cache.insert((tmdb_id, s_num), eps);
+                            }
                         }
                     }
                 }
@@ -875,17 +908,15 @@ pub fn title_similarity(a: &str, b: &str) -> f32 {
     best.min(1.0)
 }
 
-/// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
-/// popularity/vote-count tie-breaking, and optional alternative/translated titles.
-pub fn score_and_rank_matches_with_aliases(
+fn score_and_rank_matches_core(
     matches: &mut [TMDBMatch],
     queries: &[String],
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
     extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
-) -> MatchConfidence {
+) -> (MatchConfidence, bool) {
     if matches.is_empty() {
-        return MatchConfidence::Low;
+        return (MatchConfidence::Low, false);
     }
     let hint_yr = year_hint.and_then(|s| s.trim().parse::<i32>().ok());
     let mut scored: Vec<(usize, f32, bool, f32, Option<i32>, TMDBMatch)> = matches
@@ -999,7 +1030,7 @@ pub fn score_and_rank_matches_with_aliases(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let (_, _, top_comparable, top_sim, top_yr_diff, _) = &scored[0];
+    let (_, top_score, top_comparable, top_sim, top_yr_diff, _) = &scored[0];
     let confidence = if (*top_comparable && *top_sim < 0.45)
         || (matches!(top_yr_diff, Some(d) if *d >= 3) && (!*top_comparable || *top_sim < 0.78))
     {
@@ -1008,10 +1039,42 @@ pub fn score_and_rank_matches_with_aliases(
         MatchConfidence::High
     };
 
+    let clear_year_lead = matches!(top_yr_diff, Some(0) | Some(1))
+        && scored
+            .get(1)
+            .is_some_and(|second| (*top_score - second.1) >= 0.15);
+    let need_alias = confidence == MatchConfidence::Low
+        || (scored.len() >= 2
+            && !clear_year_lead
+            && !has_strong_direct_title_match(&scored[0].5, queries));
+
     for (dst, (_, _, _, _, _, m)) in matches.iter_mut().zip(scored) {
         *dst = m;
     }
-    confidence
+    (confidence, need_alias)
+}
+
+/// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
+/// popularity/vote-count tie-breaking, and optional alternative/translated titles.
+pub fn score_and_rank_matches_with_aliases(
+    matches: &mut [TMDBMatch],
+    queries: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+    extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
+) -> MatchConfidence {
+    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, extra_aliases).0
+}
+
+/// Rank TMDB candidates and also indicate whether secondary alias/translation lookup is needed
+/// to disambiguate competing candidates (skipped on clear year+score leads to avoid API bursts).
+pub fn score_and_rank_matches_with_disambig(
+    matches: &mut [TMDBMatch],
+    queries: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+) -> (MatchConfidence, bool) {
+    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, &HashMap::new())
 }
 
 /// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
@@ -1256,4 +1319,28 @@ pub fn apply_canonical_episode_group_to_meta(
     }
 
     Some(grouped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_episode_groups_cache_and_toggle() {
+        let client_default = TMDBClient::new("dummy_key", "").unwrap();
+        assert!(!client_default.prefer_episode_group_seasons);
+        let client_eg = TMDBClient::new("dummy_key", "")
+            .unwrap()
+            .with_prefer_episode_group_seasons(true);
+        assert!(client_eg.prefer_episode_group_seasons);
+
+        // Empty episode groups vector cached in episode_groups_cache is returned directly without HTTP
+        client_default
+            .episode_groups_cache
+            .lock()
+            .unwrap()
+            .insert(12345, Vec::new());
+        let hit = client_default.get_tv_episode_groups(12345).unwrap();
+        assert!(hit.is_empty());
+    }
 }
