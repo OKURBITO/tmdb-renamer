@@ -649,7 +649,20 @@ pub fn is_extra_rel_with_custom(rel_parts: &[String], custom_extra_dirs: &[Strin
     if rel_parts.len() > 1 {
         for p in &rel_parts[..rel_parts.len() - 1] {
             let pl = p.to_lowercase();
+            let suffix_is_extra = pl.rsplit_once(" - ").is_some_and(|(_, tail)| {
+                let t = tail.trim();
+                EXTRA_DIRS.contains(&t)
+                    || matches!(
+                        t,
+                        "openings & endings"
+                            | "openings and endings"
+                            | "bonus"
+                            | "bonus features"
+                            | "映像特典"
+                    )
+            });
             if EXTRA_DIRS.contains(&pl.as_str())
+                || suffix_is_extra
                 || pl.contains("[fonts]")
                 || custom_extra_dirs
                     .iter()

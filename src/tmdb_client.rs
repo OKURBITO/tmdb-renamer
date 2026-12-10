@@ -914,6 +914,7 @@ fn score_and_rank_matches_core(
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
     extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
+    audio_langs: &[String],
 ) -> (MatchConfidence, bool) {
     if matches.is_empty() {
         return (MatchConfidence::Low, false);
@@ -1018,8 +1019,22 @@ fn score_and_rank_matches_core(
             let pop_bonus = (((1.0 + m.popularity.max(0.0)).ln() * 0.008)
                 + ((1.0 + m.vote_count.max(0) as f64).ln() * 0.006))
                 .min(0.055) as f32;
+            // Gentle tie-breaker when container audio tracks (1-2 languages, excluding multi-dub BDMV)
+            // match the TMDB candidate's original_language. Never overrides strong title/year matches.
+            let lang_bonus = if !audio_langs.is_empty()
+                && audio_langs.len() <= 2
+                && !m.original_language.is_empty()
+                && audio_langs
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(&m.original_language))
+            {
+                0.045
+            } else {
+                0.0
+            };
             let rank_bonus = 0.015 / ((idx + 1) as f32);
-            let total_score = effective_sim + yr_bonus + type_bonus + pop_bonus + rank_bonus;
+            let total_score =
+                effective_sim + yr_bonus + type_bonus + pop_bonus + lang_bonus + rank_bonus;
             (idx, total_score, comparable, best_same_script_sim, yr_diff, m)
         })
         .collect();
@@ -1063,7 +1078,27 @@ pub fn score_and_rank_matches_with_aliases(
     preferred_type: Option<MediaType>,
     extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
 ) -> MatchConfidence {
-    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, extra_aliases).0
+    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, extra_aliases, &[]).0
+}
+
+/// Rank TMDB candidates with optional container audio-language tie-breaking hints and aliases.
+pub fn score_and_rank_matches_with_aliases_and_hints(
+    matches: &mut [TMDBMatch],
+    queries: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+    extra_aliases: &HashMap<(MediaType, i64), Vec<String>>,
+    audio_langs: &[String],
+) -> MatchConfidence {
+    score_and_rank_matches_core(
+        matches,
+        queries,
+        year_hint,
+        preferred_type,
+        extra_aliases,
+        audio_langs,
+    )
+    .0
 }
 
 /// Rank TMDB candidates and also indicate whether secondary alias/translation lookup is needed
@@ -1074,7 +1109,25 @@ pub fn score_and_rank_matches_with_disambig(
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
 ) -> (MatchConfidence, bool) {
-    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, &HashMap::new())
+    score_and_rank_matches_core(matches, queries, year_hint, preferred_type, &HashMap::new(), &[])
+}
+
+/// Rank TMDB candidates with container audio-language hints and disambiguation signal.
+pub fn score_and_rank_matches_with_hints(
+    matches: &mut [TMDBMatch],
+    queries: &[String],
+    year_hint: Option<&str>,
+    preferred_type: Option<MediaType>,
+    audio_langs: &[String],
+) -> (MatchConfidence, bool) {
+    score_and_rank_matches_core(
+        matches,
+        queries,
+        year_hint,
+        preferred_type,
+        &HashMap::new(),
+        audio_langs,
+    )
 }
 
 /// Rank TMDB candidates by same-script title similarity, year proximity, preferred media type,
@@ -1342,5 +1395,66 @@ mod tests {
             .insert(12345, Vec::new());
         let hit = client_default.get_tv_episode_groups(12345).unwrap();
         assert!(hit.is_empty());
+    }
+
+    #[test]
+    fn test_audio_language_hint_disambiguates_same_title_tie_without_overriding_year() {
+        let en_show = TMDBMatch {
+            tmdb_id: 1001,
+            media_type: MediaType::Tv,
+            title: "Signal".into(),
+            original_title: "Signal".into(),
+            year: "2018".into(),
+            original_language: "en".into(),
+            popularity: 20.0,
+            vote_count: 100,
+            ..TMDBMatch::default()
+        };
+        let ja_show = TMDBMatch {
+            tmdb_id: 1002,
+            media_type: MediaType::Tv,
+            title: "Signal".into(),
+            original_title: "シグナル".into(),
+            year: "2018".into(),
+            original_language: "ja".into(),
+            popularity: 18.0,
+            vote_count: 90,
+            ..TMDBMatch::default()
+        };
+
+        // Tie on title+year -> Japanese audio track promotes Japanese show
+        let mut cands = vec![en_show.clone(), ja_show.clone()];
+        score_and_rank_matches_with_hints(
+            &mut cands,
+            &["Signal".into()],
+            Some("2018"),
+            Some(MediaType::Tv),
+            &["ja".into()],
+        );
+        assert_eq!(cands[0].tmdb_id, 1002);
+
+        // Multi-dub disc (3+ audio languages) disables language bonus so higher popularity/rank keeps lead
+        let mut cands_multi = vec![en_show.clone(), ja_show.clone()];
+        score_and_rank_matches_with_hints(
+            &mut cands_multi,
+            &["Signal".into()],
+            Some("2018"),
+            Some(MediaType::Tv),
+            &["ja".into(), "zh".into(), "ko".into()],
+        );
+        assert_eq!(cands_multi[0].tmdb_id, 1001);
+
+        // Exact year match still overrides audio language hint when years differ
+        let mut ja_old = ja_show.clone();
+        ja_old.year = "2012".into();
+        let mut cands_yr = vec![ja_old, en_show];
+        score_and_rank_matches_with_hints(
+            &mut cands_yr,
+            &["Signal".into()],
+            Some("2018"),
+            Some(MediaType::Tv),
+            &["ja".into()],
+        );
+        assert_eq!(cands_yr[0].tmdb_id, 1001);
     }
 }

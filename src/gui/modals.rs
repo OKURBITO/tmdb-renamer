@@ -214,6 +214,10 @@ fn render_settings_modal(app: &mut RenamerApp, ctx: &egui::Context, pal: Palette
                     .on_hover_text(
                         "当目标目录无 .nfo 文件时自动写入含 <tmdbid> 的 movie.nfo / tvshow.nfo，锁定 Emby/Jellyfin/Plex 刮削结果。",
                     );
+                toggle_pill(ui, &mut app.cfg.enable_media_probe, "读取视频封装元数据辅助识别", pal)
+                    .on_hover_text(
+                        "仅读取 MKV/MP4 文件头（跳过正片数据，SMB/NAS 下毫秒级）：提取内嵌标题/年份/IMDb/TMDB 标签兜底乱码文件名，并结合单文件时长与音轨原声语言辅助消歧同名影视。",
+                    );
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {

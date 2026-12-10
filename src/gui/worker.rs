@@ -35,6 +35,8 @@ pub struct ScanConfigSnapshot {
     pub custom_extra_dirs: Vec<String>,
     pub append_ep_title: bool,
     pub append_season_name: bool,
+    pub prefer_episode_group_seasons: bool,
+    pub enable_media_probe: bool,
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
     pub ignore_metadata_files: bool,
@@ -53,6 +55,8 @@ impl ScanConfigSnapshot {
             custom_extra_dirs: cfg.custom_extra_dirs.clone(),
             append_ep_title: cfg.append_ep_title,
             append_season_name: cfg.append_season_name,
+            prefer_episode_group_seasons: cfg.prefer_episode_group_seasons,
+            enable_media_probe: cfg.enable_media_probe,
             id_tag_mode: cfg.id_tag_mode,
             keep_version_tag: cfg.keep_version_tag,
             ignore_metadata_files: cfg.ignore_metadata_files,
@@ -151,6 +155,7 @@ impl RenamerApp {
         let id_tag_mode = self.cfg.id_tag_mode;
         let keep_version_tag = self.cfg.keep_version_tag;
         let ignore_metadata_files = self.cfg.ignore_metadata_files;
+        let enable_media_probe = self.cfg.enable_media_probe;
         let custom_rules = self.cfg.effective_custom_rules();
         let tx = self.tx.clone();
 
@@ -177,6 +182,7 @@ impl RenamerApp {
                 id_tag_mode,
                 keep_version_tag,
                 ignore_metadata_files,
+                enable_media_probe,
                 custom_rules: Some(&custom_rules),
             };
             let (plans, warnings) =

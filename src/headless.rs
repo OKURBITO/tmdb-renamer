@@ -757,6 +757,7 @@ pub fn run_auto_batch_for_entries(
         id_tag_mode: cfg.id_tag_mode,
         keep_version_tag: cfg.keep_version_tag,
         ignore_metadata_files: cfg.ignore_metadata_files,
+        enable_media_probe: cfg.enable_media_probe,
         custom_rules: Some(&custom_rules),
     };
 

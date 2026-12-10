@@ -700,6 +700,18 @@ fn clean_query_name_inner(
     }
     let re_tyr = RE_TRAIL_YEAR.get_or_init(|| Regex::new(r"(?:\s+|-)((?:19|20)\d{2})\s*$").unwrap());
     let re_tgrp = RE_TRAIL_GROUP.get_or_init(|| Regex::new(r"\s+-[A-Za-z0-9_]+$").unwrap());
+    static RE_TRAIL_SECTION: OnceLock<Regex> = OnceLock::new();
+    let re_tsec = RE_TRAIL_SECTION.get_or_init(|| {
+        Regex::new(
+            r"(?i)\s+-\s+(?:Extras?|Specials?|Bonus(?:\s+(?:Features?|Disc|Video))?|Openings?\s*(?:&|and)\s*Endings?|NCOP(?:\s*(?:&|and)\s*NCED)?|NCED|OVAs?|OADs?|SPs?|Movies?|特典|映像特典|番外(?:篇)?)\s*$",
+        )
+        .unwrap()
+    });
+    if let Some(m) = re_tsec.find(&s) {
+        if s[..m.start()].trim().chars().count() >= 2 {
+            s = s[..m.start()].to_string();
+        }
+    }
     if let Some(c) = re_tyr.captures(&s) {
         let yr_num = c[1].parse::<i32>().unwrap_or(0);
         let prefix_len = c.get(0).map(|m| s[..m.start()].trim().chars().count()).unwrap_or(0);
@@ -767,6 +779,17 @@ fn push_unique_cand(out: &mut Vec<String>, s: &str) {
     if !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
         out.push(t.to_string());
     }
+}
+
+fn is_generic_section_suffix(s: &str) -> bool {
+    static RE_GENERIC_SECTION: OnceLock<Regex> = OnceLock::new();
+    let re = RE_GENERIC_SECTION.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:Extras?|Specials?|Bonus(?:\s+(?:Features?|Disc|Video))?|Openings?\s*(?:&|and)\s*Endings?|NCOP(?:\s*(?:&|and)\s*NCED)?|NCED|OVAs?|OADs?|SPs?|Movies?|特典|映像特典|番外(?:篇)?)$",
+        )
+        .unwrap()
+    });
+    re.is_match(s.trim())
 }
 
 /// Build an ordered list of cleaned TMDB search candidates from multi-language aliases (`/`, `|`, `   `),
@@ -914,9 +937,15 @@ pub fn build_search_query_candidates(raw_name: &str, primary_query: &str) -> Vec
                 push_unique_cand(&mut cands, lt);
             }
         }
-        if let Some((_, rhs)) = b.split_once(" - ") {
-            if rhs.trim().chars().count() >= 4 {
-                push_unique_cand(&mut cands, rhs.trim());
+        if let Some((lhs, rhs)) = b.split_once(" - ") {
+            let lt = lhs.trim();
+            let rt = rhs.trim();
+            if is_generic_section_suffix(rt) {
+                if lt.chars().count() >= 2 {
+                    push_unique_cand(&mut cands, lt);
+                }
+            } else if rt.chars().count() >= 4 {
+                push_unique_cand(&mut cands, rt);
             }
         }
         if let Some((_, rhs)) = b.split_once('：') {

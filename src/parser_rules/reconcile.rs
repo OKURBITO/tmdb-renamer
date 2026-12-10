@@ -471,7 +471,78 @@ where
             prev_tmdb_max = if tmdb_max > 0 { prev_tmdb_max + tmdb_max } else { 0 };
         }
 
+        // Multi-cour / multi-season pack folded into TMDB Season 01
+        // (e.g. Black Clover local S1(51)+S2(51)+S3(52)+S4(16)=170 vs TMDB S1(170)+S2(26)).
+        let mut folded_into_s1 = false;
+        if season_eps.len() >= 2 && season_eps.contains_key(&1) {
+            if let Some(s1_map) = tmdb_ep_maps.get(&1) {
+                let has_season_mismatch = season_eps.iter().any(|(&s, eps)| {
+                    if s <= 1 || eps.is_empty() {
+                        return false;
+                    }
+                    if !tmdb_seasons.contains(&s) {
+                        return true;
+                    }
+                    let local_max = eps.iter().copied().max().unwrap_or(0);
+                    let tmdb_s_max = tmdb_ep_maps
+                        .get(&s)
+                        .and_then(|m| m.keys().copied().max())
+                        .unwrap_or(0);
+                    tmdb_s_max > 0 && local_max > tmdb_s_max
+                });
+                if has_season_mismatch {
+                    let mut proposed: Vec<((i32, i32), i32)> = Vec::new();
+                    let mut used_s1: HashSet<i32> = HashSet::new();
+                    let mut cum_max = 0i32;
+                    let mut all_fit_s1 = true;
+
+                    for (&s, eps) in &season_eps {
+                        let mut distinct: Vec<i32> = eps.to_vec();
+                        distinct.sort_unstable();
+                        distinct.dedup();
+                        if distinct.is_empty() {
+                            continue;
+                        }
+                        let mn = distinct[0];
+                        let mx = *distinct.last().unwrap();
+                        let shift = if s == 1 {
+                            cum_max = mx;
+                            0
+                        } else if mn <= cum_max {
+                            let base = cum_max;
+                            cum_max += mx;
+                            base
+                        } else {
+                            cum_max = cum_max.max(mx);
+                            0
+                        };
+                        for ep_int in distinct {
+                            let mapped_ep = ep_int + shift;
+                            if !s1_map.contains_key(&mapped_ep) || !used_s1.insert(mapped_ep) {
+                                all_fit_s1 = false;
+                                break;
+                            }
+                            if s != 1 || mapped_ep != ep_int {
+                                proposed.push(((s, ep_int), mapped_ep));
+                            }
+                        }
+                        if !all_fit_s1 {
+                            break;
+                        }
+                    }
+
+                    if all_fit_s1 && !proposed.is_empty() {
+                        for ((s, ep_int), mapped_ep) in proposed {
+                            target_map.insert((s, ep_int), (1, mapped_ep));
+                        }
+                        folded_into_s1 = true;
+                    }
+                }
+            }
+        }
+
         // Split-cour seasons folded into an earlier TMDB season (e.g. S1+S2 -> TMDB S01 1..24)
+        if !folded_into_s1 {
         for (&s_num, eps) in &season_eps {
             if s_num > 1 && !tmdb_seasons.contains(&s_num) {
                 if let Some(&target_s) = tmdb_seasons.iter().filter(|&&ts| ts >= 1 && ts < s_num).max() {
@@ -504,6 +575,7 @@ where
                     }
                 }
             }
+        }
         }
 
         // Flat absolute pack (all in Season 01 with max_ep > TMDB S01 max) -> split across TMDB S01..SN

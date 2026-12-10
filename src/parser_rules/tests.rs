@@ -2633,3 +2633,99 @@ fn test_v316_review_final_season_cut_alias_skip_and_ep_group_toggle() {
         serde_json::from_str(r#"{"prefer_episode_group_seasons": true}"#).unwrap();
     assert!(parsed_true.prefer_episode_group_seasons);
 }
+
+#[test]
+fn test_trailing_extra_section_suffix_does_not_match_extras_show() {
+    let (q1, _, _) = clean_query_name("[Judas] Black Clover - Extras");
+    assert_eq!(q1, "Black Clover");
+    let cands1 = build_search_query_candidates("[Judas] Black Clover - Extras", &q1);
+    assert_eq!(cands1[0], "Black Clover");
+    assert!(!cands1.iter().any(|c| c.eq_ignore_ascii_case("Extras")));
+
+    let (q2, _, _) = clean_query_name("[Judas] Black Clover - Openings & Endings");
+    assert_eq!(q2, "Black Clover");
+
+    let (q3, _, _) = clean_query_name("[Judas] Overlord - Specials");
+    assert_eq!(q3, "Overlord");
+
+    // Standalone show genuinely named "Extras (2005)" must remain untouched
+    let (q4, yr4, _) = clean_query_name("Extras (2005)");
+    assert_eq!(q4, "Extras");
+    assert_eq!(yr4.as_deref(), Some("2005"));
+
+    // Even if raw primary query still contains " - Extras", candidate splitter must prefer LHS, never standalone "Extras"
+    let cands_guard = build_search_query_candidates("Black Clover - Extras", "Black Clover - Extras");
+    assert!(cands_guard.iter().any(|c| c == "Black Clover"));
+    assert!(!cands_guard.iter().any(|c| c.eq_ignore_ascii_case("Extras")));
+}
+
+#[test]
+fn test_black_clover_four_seasons_fold_into_tmdb_s01_and_prefixed_extras_archive() {
+    // 1. Prefixed extra directories archive their contents (including SP01..SP14), while normal S1 and Specials do not
+    assert!(is_extra_rel(&[
+        "[Judas] Black Clover - Extras".to_string(),
+        "[Judas] Black Clover - SP01 - Clover Clips.mkv".to_string(),
+    ]));
+    assert!(is_extra_rel(&[
+        "[Judas] Black Clover - Openings & Endings".to_string(),
+        "OP01.mkv".to_string(),
+    ]));
+    assert!(!is_extra_rel(&[
+        "[Judas] Black Clover S1".to_string(),
+        "[Judas] Black Clover - S01E01 (001).mkv".to_string(),
+    ]));
+    assert!(!is_extra_rel(&[
+        "[Judas] Overlord - Specials".to_string(),
+        "Overlord S00E01.mkv".to_string(),
+    ]));
+
+    // 2. Local S1(51)+S2(51)+S3(52)+S4(16)=170 vs TMDB S1(170)+S2(26) folds all 170 into Season 01
+    let mut items = Vec::new();
+    let specs = [(1, 51), (2, 51), (3, 52), (4, 16)];
+    for (s, cnt) in specs {
+        for e in 1..=cnt {
+            items.push(RenameItem {
+                src: PathBuf::from(format!("/src/S{}/bc_s{:02}e{:02}.mkv", s, s, e)),
+                dst: PathBuf::from(format!(
+                    "/dst/黑色五叶草 (2017)/Season {:02}/黑色五叶草 S{:02}E{:02}.mkv",
+                    s, s, e
+                )),
+                kind: ItemKind::Main,
+            });
+        }
+    }
+
+    let (reconciled, cols, warn) = reconcile_tv_episodes(
+        items,
+        |_| {
+            Ok(HashMap::from([
+                (0, "特别篇".to_string()),
+                (1, "第 1 季".to_string()),
+                (2, "第 2 季".to_string()),
+            ]))
+        },
+        |_, s| match s {
+            0 => Ok(HashMap::from([
+                (1, "夜见四重奏".to_string()),
+                (2, "全魔法骑士感恩节庆典".to_string()),
+            ])),
+            1 => Ok((1..=170).map(|e| (e, format!("第{}集", e))).collect()),
+            2 => Ok((1..=26).map(|e| (e, format!("S2第{}集", e))).collect()),
+            _ => Ok(HashMap::new()),
+        },
+        73223,
+    );
+    assert!(warn.is_none(), "unexpected warning: {:?}", warn);
+    assert!(cols.is_empty(), "unexpected collisions: {:?}", cols);
+    assert_eq!(reconciled.len(), 170);
+
+    let dsts: Vec<String> = reconciled
+        .iter()
+        .map(|it| it.dst.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(dsts.iter().all(|d| d.contains("/Season 01/")));
+    assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E01.mkv")));
+    assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E52.mkv")));
+    assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E103.mkv")));
+    assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E170.mkv")));
+}

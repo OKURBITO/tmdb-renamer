@@ -11,9 +11,10 @@ use crate::parser_rules::{
     sequel_title_precheck, sync_episode_metadata_names, validate_all_plans, BuildPlanOptions,
     FolderPlan, ItemKind, PlanStatus, ReconcileContext, RenameItem,
 };
+use crate::media_probe::probe_target_media;
 use crate::tmdb_client::{
-    score_and_rank_matches_with_aliases, score_and_rank_matches_with_disambig, MatchConfidence,
-    TMDBClient, TMDBMatch,
+    score_and_rank_matches_with_aliases_and_hints, score_and_rank_matches_with_hints,
+    MatchConfidence, TMDBClient, TMDBMatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -34,6 +35,7 @@ pub struct PlanExecConfig<'a> {
     pub id_tag_mode: TmdbIdTagMode,
     pub keep_version_tag: bool,
     pub ignore_metadata_files: bool,
+    pub enable_media_probe: bool,
     pub custom_rules: Option<&'a CustomRules>,
 }
 
@@ -1325,9 +1327,10 @@ fn rank_with_alias_fallback(
     cands: &[String],
     year_hint: Option<&str>,
     preferred_type: Option<MediaType>,
+    audio_langs: &[String],
 ) -> MatchConfidence {
     let (conf, need_alias_disambig) =
-        score_and_rank_matches_with_disambig(matches, cands, year_hint, preferred_type);
+        score_and_rank_matches_with_hints(matches, cands, year_hint, preferred_type, audio_langs);
     if !need_alias_disambig || matches.is_empty() {
         return conf;
     }
@@ -1341,7 +1344,32 @@ fn rank_with_alias_fallback(
     if aliases.is_empty() {
         return conf;
     }
-    score_and_rank_matches_with_aliases(matches, cands, year_hint, preferred_type, &aliases)
+    score_and_rank_matches_with_aliases_and_hints(
+        matches,
+        cands,
+        year_hint,
+        preferred_type,
+        &aliases,
+        audio_langs,
+    )
+}
+
+fn looks_like_opaque_filename_query(q: &str) -> bool {
+    let t = q.trim();
+    if t.chars().count() < 2 {
+        return true;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Opaque hex/hash/camera-style stems like "a1b2c3d4e5f6" or "VID_20240101"
+    if t.len() >= 8
+        && t.chars().all(|c| c.is_ascii_hexdigit())
+        && t.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 fn process_scan_target(
@@ -1350,22 +1378,59 @@ fn process_scan_target(
     mtype_pref: MediaTypePref,
     cfg: &PlanExecConfig<'_>,
 ) -> FolderPlan {
-    let qtype = if mtype_pref == MediaTypePref::Auto {
+    let probe = if cfg.enable_media_probe {
+        probe_target_media(&tgt.src_dirs, &tgt.src_files, cfg.custom_extra_dirs)
+    } else {
+        None
+    };
+
+    let mut qtype = if mtype_pref == MediaTypePref::Auto {
         tgt.guessed_type
     } else {
         mtype_pref
     };
+    // Single-file feature-length video (>= 75 min) with no TV markers -> gently prefer Movie
+    if mtype_pref == MediaTypePref::Auto && qtype == MediaTypePref::Auto && !tgt.strict_tv {
+        if let Some(ref p) = probe {
+            if p.video_file_count == 1 && p.duration_secs.is_some_and(|d| d >= 4500.0) {
+                qtype = MediaTypePref::Movie;
+            }
+        }
+    }
     let preferred_type = match qtype {
         MediaTypePref::Tv => Some(MediaType::Tv),
         MediaTypePref::Movie => Some(MediaType::Movie),
         MediaTypePref::Auto => None,
     };
 
-    let cands: &[String] = if tgt.query_candidates.is_empty() {
-        std::slice::from_ref(&tgt.query)
+    let mut effective_cands: Vec<String> = if tgt.query_candidates.is_empty() {
+        vec![tgt.query.clone()]
     } else {
-        &tgt.query_candidates
+        tgt.query_candidates.clone()
     };
+    if let Some(ref p) = probe {
+        if let Some(ref emb_title) = p.title {
+            let dup = effective_cands
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(emb_title));
+            if !dup {
+                if looks_like_opaque_filename_query(&tgt.query) {
+                    effective_cands.insert(0, emb_title.clone());
+                } else {
+                    effective_cands.push(emb_title.clone());
+                }
+            }
+        }
+    }
+    let cands: &[String] = &effective_cands;
+    let effective_year_hint: Option<String> = tgt
+        .year_hint
+        .clone()
+        .or_else(|| probe.as_ref().and_then(|p| p.year.clone()));
+    let audio_langs: &[String] = probe
+        .as_ref()
+        .map(|p| p.audio_languages.as_slice())
+        .unwrap_or(&[]);
 
     let search_res = (|| -> Result<(Vec<TMDBMatch>, MatchConfidence), String> {
         let strict_tv = mtype_pref == MediaTypePref::Tv
@@ -1385,8 +1450,20 @@ fn process_scan_target(
             }
         }
 
-        // Pass 0b: Strong explicit ID direct lookup ([tmdbid=123], {tmdb-123}, IMDb tt1234567, or .nfo)
-        let explicit = extract_explicit_ids_from_target(&tgt.src_dirs, &tgt.src_files, &tgt.folder_name);
+        // Pass 0b: Strong explicit ID direct lookup ([tmdbid=123], {tmdb-123}, IMDb tt1234567, .nfo, or container tags)
+        let mut explicit =
+            extract_explicit_ids_from_target(&tgt.src_dirs, &tgt.src_files, &tgt.folder_name);
+        if let Some(ref p) = probe {
+            if explicit.tmdb_id.is_none() {
+                explicit.tmdb_id = p.tmdb_id;
+                if explicit.tmdb_type_hint.is_none() {
+                    explicit.tmdb_type_hint = p.tmdb_type_hint;
+                }
+            }
+            if explicit.imdb_id.is_none() {
+                explicit.imdb_id = p.imdb_id.clone();
+            }
+        }
         if let Some(tid) = explicit.tmdb_id {
             let try_order: Vec<MediaType> = match preferred_type {
                 Some(pt) => {
@@ -1438,20 +1515,21 @@ fn process_scan_target(
 
         // Pass 1: try all query candidates with preferred type and year_hint
         for cq in cands {
-            let mut m = client.search(cq, qtype, tgt.year_hint.as_deref())?;
+            let mut m = client.search(cq, qtype, effective_year_hint.as_deref())?;
             if !m.is_empty() {
                 let conf = rank_with_alias_fallback(
                     client,
                     &mut m,
                     cands,
-                    tgt.year_hint.as_deref(),
+                    effective_year_hint.as_deref(),
                     preferred_type,
+                    audio_langs,
                 );
                 return Ok((m, conf));
             }
         }
         // Pass 2: if year_hint was set and Pass 1 missed, retry all candidates without year restriction
-        if tgt.year_hint.is_some() {
+        if effective_year_hint.is_some() {
             for cq in cands {
                 let mut m = client.search(cq, qtype, None)?;
                 if !m.is_empty() {
@@ -1459,8 +1537,9 @@ fn process_scan_target(
                         client,
                         &mut m,
                         cands,
-                        tgt.year_hint.as_deref(),
+                        effective_year_hint.as_deref(),
                         preferred_type,
+                        audio_langs,
                     );
                     return Ok((m, conf));
                 }
@@ -1469,8 +1548,9 @@ fn process_scan_target(
         // Pass 3: fall back to Auto (multi) only when not locked to strict TV
         if qtype != MediaTypePref::Auto && !strict_tv {
             for cq in cands {
-                let mut m = client.search(cq, MediaTypePref::Auto, tgt.year_hint.as_deref())?;
-                if m.is_empty() && tgt.year_hint.is_some() {
+                let mut m =
+                    client.search(cq, MediaTypePref::Auto, effective_year_hint.as_deref())?;
+                if m.is_empty() && effective_year_hint.is_some() {
                     m = client.search(cq, MediaTypePref::Auto, None)?;
                 }
                 if !m.is_empty() {
@@ -1478,8 +1558,9 @@ fn process_scan_target(
                         client,
                         &mut m,
                         cands,
-                        tgt.year_hint.as_deref(),
+                        effective_year_hint.as_deref(),
                         preferred_type,
+                        audio_langs,
                     );
                     return Ok((m, conf));
                 }
@@ -1885,6 +1966,7 @@ mod tests {
             id_tag_mode: TmdbIdTagMode::None,
             keep_version_tag: false,
             ignore_metadata_files: false,
+            enable_media_probe: false,
             custom_rules: None,
         };
         let out = merge_and_lift_tv_plans(
