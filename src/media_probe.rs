@@ -287,7 +287,11 @@ fn probe_mkv<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<MediaProbeInfo>
             break;
         }
         let sz = sz_opt?;
-        r.seek(SeekFrom::Start(data_pos.saturating_add(sz))).ok()?;
+        let next = data_pos.saturating_add(sz);
+        if next >= file_len {
+            break;
+        }
+        r.seek(SeekFrom::Start(next)).ok()?;
     }
 
     let seg_start = seg_data_start?;

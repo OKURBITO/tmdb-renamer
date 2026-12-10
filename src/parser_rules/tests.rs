@@ -2728,4 +2728,47 @@ fn test_black_clover_four_seasons_fold_into_tmdb_s01_and_prefixed_extras_archive
     assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E52.mkv")));
     assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E103.mkv")));
     assert!(dsts.iter().any(|d| d.ends_with("黑色五叶草 S01E170.mkv")));
+
+    // 3. Guard against false-folding an ongoing multi-season show:
+    // Local S01(1..12) + S02(1..11) vs TMDB S01(24) + S02(10) must NOT collapse S02 into S01E13..E23!
+    let mut ongoing_items = Vec::new();
+    for (s, cnt) in [(1, 12), (2, 11)] {
+        for e in 1..=cnt {
+            ongoing_items.push(RenameItem {
+                src: PathBuf::from(format!("/src/S{}/show_s{:02}e{:02}.mkv", s, s, e)),
+                dst: PathBuf::from(format!(
+                    "/dst/OngoingShow (2024)/Season {:02}/OngoingShow S{:02}E{:02}.mkv",
+                    s, s, e
+                )),
+                kind: ItemKind::Main,
+            });
+        }
+    }
+    let (ongoing_out, ongoing_cols, ongoing_warn) = reconcile_tv_episodes(
+        ongoing_items,
+        |_| {
+            Ok(HashMap::from([
+                (1, "Season 1".to_string()),
+                (2, "Season 2".to_string()),
+            ]))
+        },
+        |_, s| match s {
+            1 => Ok((1..=24).map(|e| (e, format!("S1E{}", e))).collect()),
+            2 => Ok((1..=10).map(|e| (e, format!("S2E{}", e))).collect()),
+            _ => Ok(HashMap::new()),
+        },
+        99999,
+    );
+    assert!(ongoing_warn.is_none());
+    assert!(ongoing_cols.is_empty());
+    let s1_cnt = ongoing_out
+        .iter()
+        .filter(|it| it.dst.to_string_lossy().replace('\\', "/").contains("/Season 01/"))
+        .count();
+    let s2_cnt = ongoing_out
+        .iter()
+        .filter(|it| it.dst.to_string_lossy().replace('\\', "/").contains("/Season 02/"))
+        .count();
+    assert_eq!(s1_cnt, 12);
+    assert_eq!(s2_cnt, 11);
 }

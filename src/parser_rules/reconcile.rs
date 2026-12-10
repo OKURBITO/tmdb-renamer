@@ -476,20 +476,28 @@ where
         let mut folded_into_s1 = false;
         if season_eps.len() >= 2 && season_eps.contains_key(&1) {
             if let Some(s1_map) = tmdb_ep_maps.get(&1) {
-                let has_season_mismatch = season_eps.iter().any(|(&s, eps)| {
-                    if s <= 1 || eps.is_empty() {
-                        return false;
-                    }
-                    if !tmdb_seasons.contains(&s) {
-                        return true;
-                    }
-                    let local_max = eps.iter().copied().max().unwrap_or(0);
-                    let tmdb_s_max = tmdb_ep_maps
-                        .get(&s)
-                        .and_then(|m| m.keys().copied().max())
-                        .unwrap_or(0);
-                    tmdb_s_max > 0 && local_max > tmdb_s_max
-                });
+                let s1_tmdb_max = s1_map.keys().copied().max().unwrap_or(0);
+                let local_s1_max = season_eps
+                    .get(&1)
+                    .and_then(|v| v.iter().copied().max())
+                    .unwrap_or(0);
+                let has_orphan_season = season_eps
+                    .iter()
+                    .any(|(&s, eps)| s > 1 && !eps.is_empty() && !tmdb_seasons.contains(&s));
+                let has_strong_overflow = local_s1_max > 0
+                    && s1_tmdb_max >= local_s1_max.saturating_mul(2)
+                    && season_eps.iter().any(|(&s, eps)| {
+                        if s <= 1 || eps.is_empty() {
+                            return false;
+                        }
+                        let local_max = eps.iter().copied().max().unwrap_or(0);
+                        let tmdb_s_max = tmdb_ep_maps
+                            .get(&s)
+                            .and_then(|m| m.keys().copied().max())
+                            .unwrap_or(0);
+                        tmdb_s_max > 0 && local_max > tmdb_s_max + 2
+                    });
+                let has_season_mismatch = has_orphan_season || has_strong_overflow;
                 if has_season_mismatch {
                     let mut proposed: Vec<((i32, i32), i32)> = Vec::new();
                     let mut used_s1: HashSet<i32> = HashSet::new();
